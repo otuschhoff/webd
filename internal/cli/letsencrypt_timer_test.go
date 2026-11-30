@@ -2,13 +2,75 @@ package cli
 
 import (
 	"encoding/pem"
+	"errors"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestBuildLetsEncryptTimerUnitUsesDailyCalendar(t *testing.T) {
+func TestInstallLetsEncryptTimerModifiesScheduleAndRollsBack(t *testing.T) {
+	t.Parallel()
+
+	dir := cliTestDir(t)
+	opts := defaultLetsEncryptTimerOptions()
+	configPath, absErr := filepath.Abs(filepath.Join(dir, "renew config.json"))
+	if absErr != nil {
+		t.Fatal(absErr)
+	}
+	opts.ConfigFile = configPath
+	opts.LetsEncrypt.NoPostfixACL = true
+	fail := errors.New("restart failure")
+	var restarts int
+	target := acmeTimerInstall{
+		timer:   filepath.Join(dir, letsEncryptTimerUnitName),
+		service: filepath.Join(dir, letsEncryptTimerServiceName),
+		systemctl: func(args ...string) (string, error) {
+			if args[0] == "show" {
+				return "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n", nil
+			}
+			if args[0] == "restart" {
+				restarts++
+				if restarts == 2 {
+					return "", fail
+				}
+			}
+			return "", nil
+		},
+	}
+	if err := target.install(opts, true); err != nil {
+		t.Fatal(err)
+	}
+	assertTimer := func(want string) {
+		t.Helper()
+		if got, err := configuredACMETimerInterval(target.timer); err != nil || got != want {
+			t.Fatalf("timer interval = %q, %v; want %q", got, err, want)
+		}
+	}
+	assertTimer("daily")
+	opts.Interval = "1w"
+	if err := target.install(opts, false); err != nil {
+		t.Fatal(err)
+	}
+	assertTimer("604800s")
+	opts.Interval = "12h"
+	if err := target.install(opts, false); !errors.Is(err, fail) {
+		t.Fatalf("modify = %v, want activation failure", err)
+	}
+	assertTimer("604800s")
+	cfg, err := loadLetsEncryptTimerConfig(opts.ConfigFile)
+	if err != nil || cfg.Interval != "1w" || !cfg.LetsEncrypt.options().NoPostfixACL || restarts != 3 {
+		t.Fatalf("restored config interval=%q, err=%v, restarts=%d", cfg.Interval, err, restarts)
+	}
+	service, err := os.ReadFile(target.service)
+	if err != nil || !strings.Contains(string(service), `--config-file "`+opts.ConfigFile+`"`) {
+		t.Fatalf("config path not quoted as one argument: %s (%v)", service, err)
+	}
+}
+
+func TestBuildLetsEncryptTimerUnitSchedules(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
@@ -28,17 +90,24 @@ func TestBuildLetsEncryptTimerUnitUsesDailyCalendar(t *testing.T) {
 				t.Fatalf("parse duration %q = %s, %v; want %s", tt.input, duration, err, tt.duration)
 			}
 			unit := buildLetsEncryptTimerUnit(int64(duration / time.Second))
-			for _, line := range []string{"OnCalendar=daily", "Persistent=true", "Unit=webd-letsencrypt-renew.service"} {
+			expected := []string{"Unit=webd-letsencrypt-renew.service"}
+			if duration == 24*time.Hour {
+				expected = append(expected, "OnCalendar=daily", "Persistent=true")
+			} else {
+				seconds := strconv.FormatInt(int64(duration/time.Second), 10) + "s"
+				expected = append(expected, "OnActiveSec="+seconds, "OnUnitActiveSec="+seconds)
+				if strings.Contains(unit, "OnCalendar=") || strings.Contains(unit, "Persistent=") {
+					t.Errorf("unexpected calendar schedule:\n%s", unit)
+				}
+			}
+			for _, line := range expected {
 				if !strings.Contains(unit, "\n"+line+"\n") {
 					t.Errorf("missing line %q in unit:\n%s", line, unit)
 				}
 			}
-			if strings.Contains(unit, "OnBootSec=") || strings.Contains(unit, "OnUnitActiveSec=") {
-				t.Errorf("unexpected elapsed schedule:\n%s", unit)
-			}
 		})
 	}
-	for _, input := range []string{"", "0d", "1h extra", "5"} {
+	for _, input := range []string{"", "0d", "1h extra", "5", "9223372036s1s"} {
 		t.Run("reject "+input, func(t *testing.T) {
 			t.Parallel()
 			if _, err := parseLetsEncryptTimerDuration(input); err == nil {
@@ -100,10 +169,10 @@ func TestLetsEncryptTimerConfigPersistence(t *testing.T) {
 func TestLoadLetsEncryptTimerConfig(t *testing.T) {
 	t.Parallel()
 
-	t.Run("fills blanks but defers paired path validation", func(t *testing.T) {
+	t.Run("fills defaults", func(t *testing.T) {
 		t.Parallel()
 		path := filepath.Join(cliTestDir(t), "renew.json")
-		writeCLITestFile(t, path, `{"letsencrypt":{"cert_path":"custom.crt"}}`)
+		writeCLITestFile(t, path, `{"letsencrypt":{"cert_path":"custom.crt","key_path":"custom.key"}}`)
 		got, err := loadLetsEncryptTimerConfig(path)
 		if err != nil {
 			t.Fatal(err)
@@ -118,11 +187,18 @@ func TestLoadLetsEncryptTimerConfig(t *testing.T) {
 			got.LetsEncrypt.Reload != defaults.Reload {
 			t.Errorf("missing ACME or reload defaults: %+v", got.LetsEncrypt)
 		}
-		if got.LetsEncrypt.CertPath != "custom.crt" || got.LetsEncrypt.KeyPath != "" {
-			t.Errorf("stored cert/key = %q, %q, want cert only", got.LetsEncrypt.CertPath, got.LetsEncrypt.KeyPath)
+		if got.LetsEncrypt.CertPath != "custom.crt" || got.LetsEncrypt.KeyPath != "custom.key" {
+			t.Errorf("stored cert/key = %q, %q", got.LetsEncrypt.CertPath, got.LetsEncrypt.KeyPath)
 		}
 	})
 
+	t.Run("rejects unpaired custom path", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(cliTestDir(t), "renew.json")
+		writeCLITestFile(t, path, `{"letsencrypt":{"cert_path":"custom.crt"}}`)
+		_, err := loadLetsEncryptTimerConfig(path)
+		assertCLIError(t, err, "--key-path must be provided")
+	})
 	t.Run("malformed JSON", func(t *testing.T) {
 		t.Parallel()
 		path := filepath.Join(cliTestDir(t), "renew.json")

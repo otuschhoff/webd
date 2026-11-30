@@ -138,6 +138,31 @@ were not run from this macOS checkout.
 
 Verified with build, vet, three shuffled race-test runs, the Go 1.25.4 test suite, and a Linux/amd64 cross-build. The pinned custom lint gate reported zero changed-line diagnostics against `9f5f5ac` on Darwin/arm64 and for Linux/amd64 cross-analysis; both full runs reported 389 diagnostics, down from 401. Native Linux runtime and cgo/libacl jobs were not run locally.
 
+## Phase 2 verification
+
+| Finding | Implemented behavior and regression coverage |
+|---|---|
+| O1 | A one-day ACME interval uses a persistent daily calendar schedule. Other intervals use elapsed scheduling starting one interval after activation without catch-up. Tests cover interval parsing and overflow, schedule rendering, and add/modify rollback. |
+| O2 | Setup and both timer commands stage managed changes before publication. On reported publication or activation failures, they attempt to restore files and applicable systemd state. Tests cover account and version planning, preservation of independently changed destinations, and timer recovery after failed reload or restart. Replacements are atomic per file, not across the set; see the [operator recovery procedure](README.md#recovering-from-setup-or-timer-errors). |
+| O3 | Linux/libacl updates an existing named UID entry rather than duplicating it. Tests verify file reads, directory traversal, repeatability, and preservation of unrelated effective permissions under a restrictive mask. The non-cgo variant still builds and passes its tests. |
+| O4 | ACME validates direct and saved options before issuance, retains `--no-postfix-acl` in timer settings, and stages the issued certificate/key pair. HTTP-01 challenge files use validated names, exclusive creation, and checked cleanup. Tests verify that only a service started by the current invocation is stopped and that primary and cleanup errors are both reported. |
+| O5 | Fresh Cobra command trees reject stray arguments, separate results and help from diagnostics, and report output write failures. Command and subprocess tests cover the existing 0/1 exit codes and help/version without syslog. |
+
+Build, vet, and three shuffled race-test runs passed on Darwin/arm64. On
+disposable Linux/arm64 with Go 1.25.4, `go test -race -shuffle=on
+-tags=integration ./...` passed with libacl, and `CGO_ENABLED=0 go test
+-shuffle=on ./...` passed. The tagged test checks generated reload, daily ACME,
+and elapsed ACME units with `systemd-analyze verify`. A separate container
+smoke test verified setup restores local accounts and removes the newly
+published unit and current-version link when `daemon-reload` fails. With a
+stubbed successful `daemon-reload`, Linux NSS resolved the installed account
+and group membership, and rerunning setup made no managed changes.
+
+The pinned Darwin/arm64 non-cgo lint run reported zero changed-line diagnostics
+against `acb0771` and 217 diagnostics in the full report. Live systemd
+activation and live ACME issuance were not exercised. S7 and S8 remain
+outside this phase pending policy approval.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

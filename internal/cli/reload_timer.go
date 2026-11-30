@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,7 +21,7 @@ const (
 	defaultReloadTimerPeriod = "1d"
 )
 
-func runReloadTimerAdd(interval string) error {
+func runReloadTimerAdd(out, progress io.Writer, interval string) error {
 	if err := ensureReloadTimerRoot("add"); err != nil {
 		return err
 	}
@@ -31,36 +31,23 @@ func runReloadTimerAdd(interval string) error {
 		return fmt.Errorf("parse interval %q: %w", interval, err)
 	}
 
-	serviceContent := buildReloadTimerServiceUnit()
-	timerContent := buildReloadTimerUnit(seconds)
-
-	serviceChanged, err := ensureUnitFileIfAbsent(reloadTimerServicePath, serviceContent)
+	changed, err := installReloadTimer(seconds, false, reloadTimerServicePath, reloadTimerUnitPath, runSystemctl)
 	if err != nil {
 		return err
 	}
-	timerChanged, err := ensureUnitFileIfAbsent(reloadTimerUnitPath, timerContent)
-	if err != nil {
-		return err
-	}
-
-	if serviceChanged || timerChanged {
-		if err := daemonReload(); err != nil {
+	if !changed {
+		if err := printCommandOutput(progress, "reload-timer unit files already exist; leaving definitions unchanged\n"); err != nil {
 			return err
 		}
-		fmt.Println("systemd daemon-reload completed")
-	} else {
-		fmt.Println("reload-timer unit files already exist; leaving definitions unchanged")
 	}
-
-	if _, err := runSystemctl("enable", "--now", reloadTimerUnitName); err != nil {
+	if err := printCommandOutput(progress, "enabled and started %s\n", reloadTimerUnitName); err != nil {
 		return err
 	}
-	fmt.Printf("enabled and started %s\n", reloadTimerUnitName)
 
-	return runReloadTimerShow()
+	return runReloadTimerShow(out)
 }
 
-func runReloadTimerModify(interval string) error {
+func runReloadTimerModify(out, progress io.Writer, interval string) error {
 	if err := ensureReloadTimerRoot("modify"); err != nil {
 		return err
 	}
@@ -70,94 +57,83 @@ func runReloadTimerModify(interval string) error {
 		return fmt.Errorf("parse interval %q: %w", interval, err)
 	}
 
-	if _, err := os.Stat(reloadTimerUnitPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("timer %s is not installed; run `webctl reload-timer add` first", reloadTimerUnitName)
-		}
-		return fmt.Errorf("stat %s: %w", reloadTimerUnitPath, err)
-	}
-
-	serviceChanged, err := writeUnitFileIfChanged(reloadTimerServicePath, buildReloadTimerServiceUnit())
-	if err != nil {
-		return err
-	}
-	timerChanged, err := writeUnitFileIfChanged(reloadTimerUnitPath, buildReloadTimerUnit(seconds))
+	changed, err := installReloadTimer(seconds, true, reloadTimerServicePath, reloadTimerUnitPath, runSystemctl)
 	if err != nil {
 		return err
 	}
 
-	if serviceChanged || timerChanged {
-		if err := daemonReload(); err != nil {
-			return err
-		}
-		fmt.Println("systemd daemon-reload completed")
-	}
-
-	if _, err := runSystemctl("enable", "--now", reloadTimerUnitName); err != nil {
-		return err
-	}
-	if _, err := runSystemctl("restart", reloadTimerUnitName); err != nil {
-		return err
-	}
-
-	if serviceChanged || timerChanged {
-		fmt.Printf("updated %s interval and restarted timer\n", reloadTimerUnitName)
+	if changed {
+		err = printCommandOutput(progress, "updated %s interval and restarted timer\n", reloadTimerUnitName)
 	} else {
-		fmt.Printf("timer %s already matches requested interval\n", reloadTimerUnitName)
+		err = printCommandOutput(progress, "timer %s already matches requested interval\n", reloadTimerUnitName)
+	}
+	if err != nil {
+		return err
 	}
 
-	return runReloadTimerShow()
+	return runReloadTimerShow(out)
 }
 
-func runReloadTimerDelete() error {
+func installReloadTimer(seconds int64, modify bool, servicePath, timerPath string, systemctl func(...string) (string, error)) (bool, error) {
+	if modify {
+		if _, err := os.Lstat(timerPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, fmt.Errorf("timer %s is not installed; run `webctl reload-timer add` first", reloadTimerUnitName)
+			}
+			return false, fmt.Errorf("stat %s: %w", timerPath, err)
+		}
+	}
+	files := make([]managedFile, 0, 2)
+	for _, unit := range []managedFile{
+		{path: servicePath, data: []byte(buildReloadTimerServiceUnit())},
+		{path: timerPath, data: []byte(buildReloadTimerUnit(seconds))},
+	} {
+		file, err := planUnitFile(unit.path, string(unit.data), !modify)
+		if err != nil {
+			return false, err
+		}
+		if file != nil {
+			files = append(files, *file)
+		}
+	}
+	if err := installManagedTimer(files, reloadTimerUnitName, modify, systemctl); err != nil {
+		return false, err
+	}
+	return len(files) != 0, nil
+}
+
+func runReloadTimerDelete(out io.Writer) error {
 	if err := ensureReloadTimerRoot("delete"); err != nil {
 		return err
 	}
-
-	if _, err := runSystemctl("disable", "--now", reloadTimerUnitName); err != nil && !isUnitNotFoundError(err) {
+	removed, err := deleteManagedTimer(
+		[]string{reloadTimerUnitPath, reloadTimerServicePath},
+		reloadTimerUnitName,
+		runSystemctl,
+	)
+	if err != nil {
 		return err
 	}
-
-	removedAny := false
-	for _, path := range []string{reloadTimerUnitPath, reloadTimerServicePath} {
-		if err := os.Remove(path); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return fmt.Errorf("remove %s: %w", path, err)
-		}
-		removedAny = true
-		fmt.Printf("removed %s\n", path)
+	if !removed {
+		return printCommandOutput(out, "reload-timer files were already absent\n")
 	}
-
-	if removedAny {
-		if err := daemonReload(); err != nil {
-			return err
-		}
-		fmt.Println("systemd daemon-reload completed")
-	}
-
-	if !removedAny {
-		fmt.Println("reload-timer files were already absent")
-	}
-	return nil
+	return printCommandOutput(out, "removed reload-timer unit files; systemd daemon-reload completed\n")
 }
 
-func runReloadTimerShow() error {
-	fmt.Printf("timer unit: %s\n", reloadTimerUnitPath)
-	fmt.Printf("service unit: %s\n", reloadTimerServicePath)
+func runReloadTimerShow(w io.Writer) error {
+	var report strings.Builder
+	fmt.Fprintf(&report, "timer unit: %s\nservice unit: %s\n", reloadTimerUnitPath, reloadTimerServicePath)
 
 	timerExists := fileExists(reloadTimerUnitPath)
 	serviceExists := fileExists(reloadTimerServicePath)
-	fmt.Printf("timer file exists: %t\n", timerExists)
-	fmt.Printf("service file exists: %t\n", serviceExists)
+	fmt.Fprintf(&report, "timer file exists: %t\nservice file exists: %t\n", timerExists, serviceExists)
 
 	if timerExists {
 		interval, err := configuredReloadTimerInterval(reloadTimerUnitPath)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("configured interval: %s\n", interval)
+		fmt.Fprintf(&report, "configured interval: %s\n", interval)
 	}
 
 	out, err := runSystemctl(
@@ -172,22 +148,22 @@ func runReloadTimerShow() error {
 	)
 	if err != nil {
 		if isUnitNotFoundError(err) {
-			fmt.Printf("systemd status: unit %s not loaded\n", reloadTimerUnitName)
-			return nil
+			fmt.Fprintf(&report, "systemd status: unit %s not loaded\n", reloadTimerUnitName)
+			return printCommandOutput(w, "%s", report.String())
 		}
 		return err
 	}
 
-	fmt.Println("systemd state:")
+	report.WriteString("systemd state:\n")
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
-		fmt.Printf("  %s\n", trimmed)
+		fmt.Fprintf(&report, "  %s\n", trimmed)
 	}
 
-	return nil
+	return printCommandOutput(w, "%s", report.String())
 }
 
 func ensureReloadTimerRoot(action string) error {
@@ -198,44 +174,45 @@ func ensureReloadTimerRoot(action string) error {
 }
 
 func ensureUnitFileIfAbsent(path, content string) (bool, error) {
-	if _, err := os.Stat(path); err == nil {
-		return false, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("stat %s: %w", path, err)
-	}
+	return installPlannedUnit(planUnitFile(path, content, true))
+}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return false, fmt.Errorf("create systemd directory for %s: %w", path, err)
+func writeUnitFileIfChanged(path, content string) (bool, error) {
+	return installPlannedUnit(planUnitFile(path, content, false))
+}
+
+func installPlannedUnit(file *managedFile, err error) (bool, error) {
+	if err != nil || file == nil {
+		return false, err
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return false, fmt.Errorf("write unit file %s: %w", path, err)
+	if err := installManagedFiles([]managedFile{*file}, nil, nil); err != nil {
+		return false, err
 	}
 	return true, nil
 }
 
-func writeUnitFileIfChanged(path, content string) (bool, error) {
-	existing, err := os.ReadFile(path)
+func planUnitFile(path, content string, onlyIfAbsent bool) (*managedFile, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &managedFile{path: path, data: []byte(content), mode: 0o644, uid: os.Geteuid(), gid: os.Getegid(), createOnly: true}, nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				return false, fmt.Errorf("create systemd directory for %s: %w", path, err)
-			}
-			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-				return false, fmt.Errorf("write unit file %s: %w", path, err)
-			}
-			return true, nil
-		}
-		return false, fmt.Errorf("read unit file %s: %w", path, err)
+		return nil, fmt.Errorf("stat unit file %s: %w", path, err)
 	}
-
-	if string(existing) == content {
-		return false, nil
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("unit file %s is not a regular file", path)
 	}
-
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return false, fmt.Errorf("write unit file %s: %w", path, err)
+	if onlyIfAbsent {
+		return nil, nil
 	}
-	return true, nil
+	existing, err := os.ReadFile(path) //nolint:gosec // The caller supplies a managed systemd unit path, checked above.
+	if err != nil {
+		return nil, fmt.Errorf("read unit file %s: %w", path, err)
+	}
+	if string(existing) == content && info.Mode().Perm() == 0o644 && hasManagedOwner(info, os.Geteuid(), os.Getegid()) {
+		return nil, nil
+	}
+	return &managedFile{path: path, data: []byte(content), mode: 0o644, uid: os.Geteuid(), gid: os.Getegid(), expected: info}, nil
 }
 
 func configuredReloadTimerInterval(path string) (string, error) {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -60,7 +61,11 @@ func DefaultOptions() Options {
 
 // Run locates running webd processes and sends them SIGHUP for in-place reload.
 func Run(opts Options) error {
-	logs, err := app.NewForCommand("webctl", false)
+	return runReload(os.Stderr, opts)
+}
+
+func runReload(logOut io.Writer, opts Options) error {
+	logs, err := app.NewForCommandWithOutput("webctl", false, logOut)
 	if err != nil {
 		return fmt.Errorf("setup syslog loggers: %w", err)
 	}
@@ -89,21 +94,9 @@ func Run(opts Options) error {
 		return err
 	}
 
-	var pids []int
-	if !opts.PrepareOnly {
-		pids, err = findHTTPSDPIDs()
-		if err != nil {
-			errLog.Printf("reload process discovery failed err=%v", err)
-			return err
-		}
-		if len(pids) == 0 {
-			return fmt.Errorf("no running webd process found")
-		}
-
-		if err := ensurePortsBoundByHTTPSD(opts.HTTPAddr, opts.HTTPSAddr, pids); err != nil {
-			errLog.Printf("reload active-port validation failed err=%v", err)
-			return err
-		}
+	pids, err := findReloadTargets(opts, logs)
+	if err != nil {
+		return err
 	}
 
 	var artifactsChanged bool
@@ -122,13 +115,12 @@ func Run(opts Options) error {
 		opsLog.Printf("staged runtime artifacts config=%s cert=%s key=%s owner=%s", opts.ConfigDest, opts.TLSCertDest, opts.TLSKeyDest, opts.RunUser)
 	}
 
+	if !artifactsChanged && !opts.Force {
+		opsLog.Printf("no runtime artifact changes detected; skipping reload")
+		return nil
+	}
 	if !artifactsChanged {
-		if opts.Force {
-			opsLog.Printf("no runtime artifact changes detected; forcing reload due to --force")
-		} else {
-			opsLog.Printf("no runtime artifact changes detected; skipping reload")
-			return nil
-		}
+		opsLog.Printf("no runtime artifact changes detected; forcing reload due to --force")
 	}
 
 	if opts.PrepareOnly {
@@ -136,14 +128,37 @@ func Run(opts Options) error {
 		return nil
 	}
 
+	return signalReloadTargets(pids, logs)
+}
+
+func findReloadTargets(opts Options, logs *app.LoggerSet) ([]int, error) {
+	if opts.PrepareOnly {
+		return nil, nil
+	}
+	pids, err := findHTTPSDPIDs()
+	if err != nil {
+		logs.Error.Printf("reload process discovery failed err=%v", err)
+		return nil, err
+	}
+	if len(pids) == 0 {
+		return nil, fmt.Errorf("no running webd process found")
+	}
+	if err := ensurePortsBoundByHTTPSD(opts.HTTPAddr, opts.HTTPSAddr, pids); err != nil {
+		logs.Error.Printf("reload active-port validation failed err=%v", err)
+		return nil, err
+	}
+	return pids, nil
+}
+
+func signalReloadTargets(pids []int, logs *app.LoggerSet) error {
 	sent := 0
 	for _, pid := range pids {
 		if killErr := syscall.Kill(pid, syscall.SIGHUP); killErr != nil {
-			errLog.Printf("reload signal failed pid=%d err=%v", pid, killErr)
+			logs.Error.Printf("reload signal failed pid=%d err=%v", pid, killErr)
 			continue
 		}
 		sent++
-		opsLog.Printf("sent SIGHUP to pid=%d", pid)
+		logs.Ops.Printf("sent SIGHUP to pid=%d", pid)
 	}
 
 	if sent == 0 {

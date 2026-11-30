@@ -1,10 +1,10 @@
 package cli
 
 import (
-	"cmp"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -18,9 +18,10 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"webd/internal/app"
@@ -49,18 +50,6 @@ routes:
   handler: app1
 `
 
-type passwdEntry struct {
-	name string
-	uid  int
-	gid  int
-}
-
-type groupEntry struct {
-	name    string
-	gid     int
-	members []string
-}
-
 const (
 	webdMinUID = 500
 	webdMaxUID = 999
@@ -68,96 +57,150 @@ const (
 
 // runSetup prepares the host for webd by creating accounts, fixing permissions,
 // provisioning config, and updating the systemd unit.
-func runSetup(opts SetupOptions) error {
+func runSetup(out io.Writer, opts SetupOptions) error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("setup must be run as root because it modifies /etc/passwd, /etc/group, file ownership/permissions, and systemd unit files")
-	}
-
-	webdGroup, webdGroupCreated, err := ensureGroupExists(defaultServiceGroup, -1)
-	if err != nil {
-		return err
-	}
-	if webdGroupCreated {
-		fmt.Printf("created group %s gid=%d\n", defaultServiceGroup, webdGroup)
-	}
-
-	webdUID, webdPrimaryGID, webdUserCreated, webdUIDChanged, err := ensureUserExists(defaultServiceUser, webdGroup)
-	if err != nil {
-		return err
-	}
-	if webdUserCreated {
-		fmt.Printf("created user %s uid=%d gid=%d\n", defaultServiceUser, webdUID, webdPrimaryGID)
-	}
-	if webdUIDChanged {
-		fmt.Printf("updated user %s uid=%d gid=%d to enforce allowed uid range %d-%d\n", defaultServiceUser, webdUID, webdPrimaryGID, webdMinUID, webdMaxUID)
-	}
-
-	tlskeyGID, tlskeyCreated, err := ensureGroupExists("tlskey", -1)
-	if err != nil {
-		return err
-	}
-	if tlskeyCreated {
-		fmt.Printf("created group tlskey gid=%d\n", tlskeyGID)
-	}
-
-	membershipChanged, err := ensureUserInGroup(defaultServiceUser, "tlskey")
-	if err != nil {
-		return err
-	}
-	if membershipChanged {
-		fmt.Printf("added user %s to group tlskey\n", defaultServiceUser)
-	}
-
-	if err := validateServiceIdentity(defaultServiceUser, defaultServiceGroup, "tlskey"); err != nil {
-		return err
-	}
-	if err := validateAccountDatabases(defaultServiceUser, "tlskey"); err != nil {
-		return err
-	}
-
-	if err := ensureTLSCertAndKey(opts.TLSCertPath, opts.TLSKeyPath); err != nil {
-		return err
-	}
-
-	if err := ensureEtcConfig(webdGroup); err != nil {
-		return err
-	}
-
-	installedWebdPath, installedWebctlPath, err := ensureVersionedInstall()
-	if err != nil {
-		return err
-	}
-	if installedWebdPath != "" || installedWebctlPath != "" {
-		fmt.Printf("ensured versioned install webd=%s webctl=%s\n", installedWebdPath, installedWebctlPath)
-	}
-
-	if err := ensureRootPathIncludesWebctlDir(DefaultWebctlPath); err != nil {
-		return err
-	}
-
-	if err := ensureWebctlShellCompletions(DefaultWebctlPath); err != nil {
-		return err
 	}
 
 	if err := ensureSystemdVersionForUnit(ServiceUnitContent); err != nil {
 		return err
 	}
-
-	serviceChanged, err := ensureSystemdUnit(opts.ServicePath, ServiceUnitContent, opts.Force)
+	unit, err := planSetupUnit(opts.ServicePath, ServiceUnitContent, opts.Force)
 	if err != nil {
 		return err
 	}
-	if serviceChanged {
-		fmt.Printf("updated systemd unit %s\n", opts.ServicePath)
-		if err := daemonReload(); err != nil {
-			return err
-		}
-		fmt.Println("systemd daemon-reload completed")
-	} else {
-		fmt.Println("systemd service file is already up-to-date")
+	versionFiles, completionBinary, err := planVersionedInstall("/opt/webd")
+	if err != nil {
+		return err
+	}
+	completions, err := planWebctlShellCompletions(completionBinary)
+	if err != nil {
+		return err
+	}
+	profiles, err := planRootPath(DefaultWebctlPath)
+	if err != nil {
+		return err
+	}
+	tlsFiles, err := planTLSCertAndKey(opts.TLSCertPath, opts.TLSKeyPath)
+	if err != nil {
+		return err
+	}
+	accountFiles, gid, err := planSetupAccounts("/etc/passwd", "/etc/group")
+	if err != nil {
+		return err
+	}
+	config, err := planSetupConfig(DefaultConfigPath, gid)
+	if err != nil {
+		return err
 	}
 
-	fmt.Println("setup complete")
+	files := versionFiles
+	files = append(files, completions...)
+	files = append(files, profiles...)
+	files = append(files, tlsFiles...)
+	if config != nil {
+		files = append(files, *config)
+	}
+	files = append(files, accountFiles...)
+	if unit != nil {
+		files = append(files, *unit)
+	}
+	if err := validateSetupPaths(opts); err != nil {
+		return err
+	}
+	return finishSetup(out, opts, files, gid, len(tlsFiles) != 0, unit != nil)
+}
+
+func finishSetup(out io.Writer, opts SetupOptions, files []managedFile, gid int, prepareTLS, reload bool) (result error) {
+	etcDir, err := prepareSetupConfigDir(defaultEtcDir, gid)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, etcDir.file.Close()) }()
+	if err := applySetup(opts, files, etcDir, prepareTLS, reload); err != nil {
+		return err
+	}
+	return reportSetup(out, files, reload)
+}
+
+func applySetup(opts SetupOptions, files []managedFile, etcDir *setupConfigDir, prepareTLS, reload bool) error {
+	if prepareTLS {
+		if err := os.MkdirAll(filepath.Dir(opts.TLSCertPath), 0o755); err != nil { //nolint:gosec // Public certificates may be read by non-root consumers.
+			return fmt.Errorf("create cert directory: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(opts.TLSKeyPath), 0o700); err != nil {
+			return fmt.Errorf("create key directory: %w", err)
+		}
+	}
+	var reloadAttempted bool
+	return installManagedFiles(files, func() error {
+		if err := validateServiceIdentity(defaultServiceUser, defaultServiceGroup, "tlskey"); err != nil {
+			return err
+		}
+		if err := etcDir.apply(); err != nil {
+			return err
+		}
+		if reload {
+			reloadAttempted = true
+			return daemonReload()
+		}
+		return nil
+	}, func() error {
+		err := etcDir.restore()
+		if reloadAttempted {
+			err = errors.Join(err, daemonReload())
+		}
+		return err
+	})
+}
+
+func reportSetup(out io.Writer, files []managedFile, reloaded bool) error {
+	for _, file := range files {
+		if err := printCommandOutput(out, "updated %s\n", file.path); err != nil {
+			return err
+		}
+	}
+	var err error
+	if reloaded {
+		err = printCommandOutput(out, "systemd daemon-reload completed\n")
+	} else {
+		err = printCommandOutput(out, "systemd service file is already up-to-date\n")
+	}
+	if err != nil {
+		return err
+	}
+	return printCommandOutput(out, "setup complete\n")
+}
+
+func validateSetupPaths(opts SetupOptions) error {
+	// Reserve these paths even when an existing file needs no update.
+	reserved := make(map[string]bool)
+	for _, path := range []string{"/etc/passwd", "/etc/group", DefaultConfigPath, "/opt/webd/current"} {
+		dest, err := managedDestination(path)
+		if err != nil {
+			return err
+		}
+		reserved[dest] = true
+	}
+	custom := []struct{ path, role string }{
+		{path: opts.TLSCertPath, role: "tls certificate"},
+		{path: opts.TLSKeyPath, role: "tls private key"},
+		{path: opts.ServicePath, role: "systemd service"},
+	}
+	seen := make(map[string]string, len(custom))
+	for _, dest := range custom {
+		path, err := managedDestination(dest.path)
+		if err != nil {
+			return err
+		}
+		if prior, ok := seen[path]; ok {
+			return fmt.Errorf("%s and %s share destination %s", prior, dest.role, path)
+		}
+		seen[path] = dest.role
+		if reserved[path] {
+			return fmt.Errorf("%s destination %s conflicts with a reserved managed path", dest.role, path)
+		}
+	}
 	return nil
 }
 
@@ -166,11 +209,7 @@ type shellCompletionTarget struct {
 	path  string
 }
 
-func ensureWebctlShellCompletions(webctlPath string) error {
-	if err := ensureWebctlSbinPath(webctlPath); err != nil {
-		return err
-	}
-
+func planWebctlShellCompletions(webctlPath string) ([]managedFile, error) {
 	targets := []shellCompletionTarget{
 		{shell: "bash", path: "/usr/share/bash-completion/completions/webctl"},
 		{shell: "zsh", path: "/usr/share/zsh/site-functions/_webctl"},
@@ -178,33 +217,32 @@ func ensureWebctlShellCompletions(webctlPath string) error {
 		{shell: "tcsh", path: "/etc/profile.d/webctl.csh"},
 	}
 
+	files := make([]managedFile, 0, len(targets))
 	for _, target := range targets {
 		content, err := generateShellCompletion(webctlPath, target.shell)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		changed, err := writeTextFileIfChanged(target.path, content, 0o644)
+		file, err := planUnitFile(target.path, content, false)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if changed {
-			fmt.Printf("updated webctl %s completion: %s\n", target.shell, target.path)
-		} else {
-			fmt.Printf("webctl %s completion already up-to-date: %s\n", target.shell, target.path)
+		if file != nil {
+			files = append(files, *file)
 		}
 	}
 
-	return nil
+	return files, nil
 }
 
-func ensureRootPathIncludesWebctlDir(webctlPath string) error {
+func planRootPath(webctlPath string) ([]managedFile, error) {
 	if err := ensureWebctlSbinPath(webctlPath); err != nil {
-		return err
+		return nil, err
 	}
 
 	webctlDir := filepath.Clean(filepath.Dir(strings.TrimSpace(webctlPath)))
 	if webctlDir == "." || webctlDir == "/" || webctlDir == "" {
-		return fmt.Errorf("invalid webctl path for PATH setup: %q", webctlPath)
+		return nil, fmt.Errorf("invalid webctl path for PATH setup: %q", webctlPath)
 	}
 
 	shScriptPath := "/etc/profile.d/webctl-path.sh"
@@ -228,62 +266,59 @@ fi
 		{path: cshScriptPath, content: cshContent},
 	}
 
+	files := make([]managedFile, 0, len(targets))
 	for _, target := range targets {
-		changed, err := writeTextFileIfChanged(target.path, target.content, 0o644)
+		file, err := planUnitFile(target.path, target.content, false)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if changed {
-			fmt.Printf("updated root PATH profile script: %s\n", target.path)
-		} else {
-			fmt.Printf("root PATH profile script already up-to-date: %s\n", target.path)
+		if file != nil {
+			files = append(files, *file)
 		}
 	}
-
-	return nil
+	return files, nil
 }
 
-func ensureTLSCertAndKey(certPath, keyPath string) error {
-	_, certErr := os.Stat(certPath)
-	_, keyErr := os.Stat(keyPath)
-
-	if certErr == nil && keyErr == nil {
-		fmt.Printf("verified TLS cert/key exist cert=%s key=%s\n", certPath, keyPath)
-		return nil
+func planTLSCertAndKey(certPath, keyPath string) ([]managedFile, error) {
+	certInfo, err := statSetupRegularFile(certPath)
+	if err != nil {
+		return nil, err
 	}
-
-	if certErr == nil && !errors.Is(keyErr, os.ErrNotExist) {
-		return fmt.Errorf("stat TLS key %s: %w", keyPath, keyErr)
+	keyInfo, err := statSetupRegularFile(keyPath)
+	if err != nil {
+		return nil, err
 	}
-	if keyErr == nil && !errors.Is(certErr, os.ErrNotExist) {
-		return fmt.Errorf("stat TLS cert %s: %w", certPath, certErr)
+	if certInfo != nil && keyInfo != nil {
+		if _, loadErr := tls.LoadX509KeyPair(certPath, keyPath); loadErr != nil {
+			return nil, fmt.Errorf("validate existing tls certificate and key: %w", loadErr)
+		}
+		return nil, nil
 	}
-
 	hostname, err := os.Hostname()
 	if err != nil || strings.TrimSpace(hostname) == "" {
 		hostname = "localhost"
 	}
 
-	fmt.Printf("TLS cert/key not found; generating self-signed certificate for %q cert=%s key=%s\n", hostname, certPath, keyPath)
-
-	if err := generateSelfSignedCert(hostname, certPath, keyPath); err != nil {
-		return fmt.Errorf("generate self-signed TLS cert: %w", err)
+	cert, key, err := generateSelfSignedCert(hostname)
+	if err != nil {
+		return nil, fmt.Errorf("generate self-signed tls cert: %w", err)
 	}
-
-	fmt.Printf("generated self-signed TLS cert/key cert=%s key=%s\n", certPath, keyPath)
-	return nil
+	return []managedFile{
+		{path: certPath, data: cert, mode: 0o644, uid: os.Geteuid(), gid: os.Getegid(), createOnly: certInfo == nil, expected: certInfo},
+		{path: keyPath, data: key, mode: 0o600, uid: os.Geteuid(), gid: os.Getegid(), createOnly: keyInfo == nil, expected: keyInfo},
+	}, nil
 }
 
-func generateSelfSignedCert(hostname, certPath, keyPath string) error {
+func generateSelfSignedCert(hostname string) ([]byte, []byte, error) {
 	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return fmt.Errorf("generate ECDSA key: %w", err)
+		return nil, nil, fmt.Errorf("generate ecdsa key: %w", err)
 	}
 
 	serialMax := new(big.Int).Lsh(big.NewInt(1), 128)
 	serial, err := rand.Int(rand.Reader, serialMax)
 	if err != nil {
-		return fmt.Errorf("generate serial number: %w", err)
+		return nil, nil, fmt.Errorf("generate serial number: %w", err)
 	}
 
 	now := time.Now().UTC()
@@ -311,40 +346,16 @@ func generateSelfSignedCert(hostname, certPath, keyPath string) error {
 
 	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &privKey.PublicKey, privKey)
 	if err != nil {
-		return fmt.Errorf("create certificate: %w", err)
+		return nil, nil, fmt.Errorf("create certificate: %w", err)
 	}
 
 	keyDER, err := x509.MarshalPKCS8PrivateKey(privKey)
 	if err != nil {
-		return fmt.Errorf("marshal private key: %w", err)
+		return nil, nil, fmt.Errorf("marshal private key: %w", err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(certPath), 0o755); err != nil {
-		return fmt.Errorf("create cert directory: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
-		return fmt.Errorf("create key directory: %w", err)
-	}
-
-	certFile, err := os.OpenFile(certPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("create cert file %s: %w", certPath, err)
-	}
-	defer certFile.Close()
-	if err := pem.Encode(certFile, &pem.Block{Type: "CERTIFICATE", Bytes: certDER}); err != nil {
-		return fmt.Errorf("write cert PEM: %w", err)
-	}
-
-	keyFile, err := os.OpenFile(keyPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return fmt.Errorf("create key file %s: %w", keyPath, err)
-	}
-	defer keyFile.Close()
-	if err := pem.Encode(keyFile, &pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}); err != nil {
-		return fmt.Errorf("write key PEM: %w", err)
-	}
-
-	return nil
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), nil
 }
 
 func ensureWebctlSbinPath(webctlPath string) error {
@@ -360,9 +371,6 @@ func ensureWebctlSbinPath(webctlPath string) error {
 }
 
 func generateShellCompletion(webctlPath, shell string) (string, error) {
-	if err := ensureWebctlSbinPath(webctlPath); err != nil {
-		return "", err
-	}
 	cmd := exec.Command(webctlPath, "completion", shell)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -371,78 +379,82 @@ func generateShellCompletion(webctlPath, shell string) (string, error) {
 	return string(out), nil
 }
 
-func writeTextFileIfChanged(path, content string, mode os.FileMode) (bool, error) {
-	if existing, err := os.ReadFile(path); err == nil {
-		if string(existing) == content {
-			return false, nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("read existing file %s: %w", path, err)
+func planSetupConfig(path string, gid int) (*managedFile, error) {
+	info, err := statSetupRegularFile(path)
+	if err != nil || info != nil {
+		return nil, err
 	}
-
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return false, fmt.Errorf("create directory for %s: %w", path, err)
-	}
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
-		return false, fmt.Errorf("write %s: %w", path, err)
-	}
-	return true, nil
+	return &managedFile{path: path, data: []byte(defaultConfigYAML), mode: 0o640, uid: os.Geteuid(), gid: gid, createOnly: true}, nil
 }
 
-func ensureEtcConfig(webdGroup int) error {
-	const etcDir = defaultEtcDir
-	const configPath = DefaultConfigPath
+type setupConfigDir struct {
+	file             *os.File
+	uid, gid, newGID int
+	mode             os.FileMode
+	changed          bool
+}
 
-	if err := os.MkdirAll(etcDir, 0o750); err != nil {
-		return fmt.Errorf("create %s: %w", etcDir, err)
-	}
-	if err := os.Chown(etcDir, 0, webdGroup); err != nil {
-		return fmt.Errorf("chown %s to root:%s: %w", etcDir, defaultServiceGroup, err)
-	}
-	if err := os.Chmod(etcDir, 0o750); err != nil {
-		return fmt.Errorf("chmod %s to 0750: %w", etcDir, err)
-	}
-	fmt.Printf("ensured %s ownership=root:%s perms=750\n", etcDir, defaultServiceGroup)
-
-	if _, err := os.Stat(configPath); errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(configPath, []byte(defaultConfigYAML), 0o640); err != nil {
-			return fmt.Errorf("write default config %s: %w", configPath, err)
+func prepareSetupConfigDir(path string, gid int) (*setupConfigDir, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkdirErr := os.Mkdir(path, 0o750); mkdirErr != nil {
+			return nil, fmt.Errorf("create config directory %s: %w", path, mkdirErr)
 		}
-		if err := os.Chown(configPath, 0, webdGroup); err != nil {
-			return fmt.Errorf("chown %s to root:%s: %w", configPath, defaultServiceGroup, err)
-		}
-		fmt.Printf("deployed config example to %s\n", configPath)
-	} else if err != nil {
-		return fmt.Errorf("stat %s: %w", configPath, err)
-	} else {
-		fmt.Printf("config file already exists: %s\n", configPath)
+		info, err = os.Lstat(path)
 	}
+	if err != nil {
+		return nil, fmt.Errorf("stat config directory %s: %w", path, err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || !ok {
+		return nil, fmt.Errorf("invalid config directory %s", path)
+	}
+	file, err := os.Open(path) //nolint:gosec // Setup opens the fixed config directory after checking it is a directory.
+	if err != nil {
+		return nil, fmt.Errorf("open config directory %s: %w", path, err)
+	}
+	return &setupConfigDir{file: file, uid: int(stat.Uid), gid: int(stat.Gid), mode: info.Mode(), newGID: gid}, nil
+}
 
+func (d *setupConfigDir) apply() error {
+	d.changed = true
+	if err := d.file.Chown(0, d.newGID); err != nil {
+		return fmt.Errorf("set config directory ownership: %w", err)
+	}
+	if err := d.file.Chmod(0o750); err != nil {
+		return fmt.Errorf("set config directory mode: %w", err)
+	}
 	return nil
 }
 
-func ensureSystemdUnit(path, desired string, force bool) (bool, error) {
-	existing, err := os.ReadFile(path)
-	if err == nil {
-		if string(existing) == desired {
-			if !force {
-				return false, nil
-			}
-		}
-		if string(existing) != desired && !force {
-			return false, fmt.Errorf("systemd unit %s differs from required defaults; rerun setup with --force to overwrite it", path)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("read systemd unit %s: %w", path, err)
+func (d *setupConfigDir) restore() error {
+	if !d.changed {
+		return nil
 	}
+	return errors.Join(d.file.Chown(d.uid, d.gid), d.file.Chmod(d.mode))
+}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return false, fmt.Errorf("create systemd dir for %s: %w", path, err)
+func planSetupUnit(path, desired string, force bool) (*managedFile, error) {
+	info, err := statSetupRegularFile(path)
+	if err != nil {
+		return nil, err
 	}
-	if err := os.WriteFile(path, []byte(desired), 0o644); err != nil {
-		return false, fmt.Errorf("write systemd unit %s: %w", path, err)
+	if info != nil && !force {
+		existing, err := os.ReadFile(path) //nolint:gosec // Root setup reads its configured systemd unit after a regular-file check.
+		if err != nil {
+			return nil, fmt.Errorf("read systemd unit %s: %w", path, err)
+		}
+		if string(existing) != desired {
+			return nil, fmt.Errorf("systemd unit %s differs from required defaults; rerun setup with --force to overwrite it", path)
+		}
+		if info.Mode().Perm() == 0o644 && hasManagedOwner(info, os.Geteuid(), os.Getegid()) {
+			return nil, nil
+		}
 	}
-	return true, nil
+	return &managedFile{
+		path: path, data: []byte(desired), mode: 0o644, uid: os.Geteuid(), gid: os.Getegid(),
+		createOnly: info == nil, expected: info,
+	}, nil
 }
 
 func daemonReload() error {
@@ -494,86 +506,141 @@ func detectSystemdMajorVersion() (int, error) {
 	return v, nil
 }
 
-func ensureVersionedInstall() (string, string, error) {
-	const installRoot = "/opt/webd"
-
+func planVersionedInstall(installRoot string) ([]managedFile, string, error) {
 	versionDirName, err := buildVersionDirName()
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-
 	webctlSourcePath, webdSourcePath, err := resolveInstallSourceBinaries()
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
+	return planVersionFiles(installRoot, versionDirName, webdSourcePath, webctlSourcePath)
+}
 
-	versionDir := filepath.Join(installRoot, versionDirName)
-	versionBinDir := filepath.Join(versionDir, "libexec")
-	versionSbinDir := filepath.Join(versionDir, "sbin")
-	versionWebdPath := filepath.Join(versionBinDir, "webd")
-	versionWebctlPath := filepath.Join(versionSbinDir, "webctl")
-	currentLink := filepath.Join(installRoot, "current")
-
-	if err := os.MkdirAll(versionBinDir, 0o755); err != nil {
-		return "", "", fmt.Errorf("create versioned binary dir %s: %w", versionBinDir, err)
+func planVersionFiles(root, version, webdSource, webctlSource string) ([]managedFile, string, error) {
+	if filepath.Base(version) != version || !looksLikeVersion(version) {
+		return nil, "", fmt.Errorf("invalid install version %q", version)
 	}
-	if err := os.MkdirAll(versionSbinDir, 0o755); err != nil {
-		return "", "", fmt.Errorf("create versioned binary dir %s: %w", versionSbinDir, err)
-	}
-
-	if _, err := os.Stat(versionWebdPath); errors.Is(err, os.ErrNotExist) {
-		if err := copyFile(webdSourcePath, versionWebdPath, 0o755); err != nil {
-			return "", "", fmt.Errorf("install webd binary to %s: %w", versionWebdPath, err)
-		}
-	} else if err != nil {
-		return "", "", fmt.Errorf("stat installed binary %s: %w", versionWebdPath, err)
-	}
-
-	if _, err := os.Stat(versionWebctlPath); errors.Is(err, os.ErrNotExist) {
-		if err := copyFile(webctlSourcePath, versionWebctlPath, 0o755); err != nil {
-			return "", "", fmt.Errorf("install webctl binary to %s: %w", versionWebctlPath, err)
-		}
-	} else if err != nil {
-		return "", "", fmt.Errorf("stat installed binary %s: %w", versionWebctlPath, err)
-	}
-
-	newestVersionDir, err := newestInstalledVersionDir(installRoot)
+	versionDir := filepath.Join(root, version)
+	selected, err := selectSetupVersion(root, versionDir)
 	if err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-
-	needsLinkUpdate := true
-	if target, err := os.Readlink(currentLink); err == nil {
-		resolvedTarget := target
-		if !filepath.IsAbs(resolvedTarget) {
-			resolvedTarget = filepath.Join(installRoot, resolvedTarget)
+	files := make([]managedFile, 0, 3)
+	completionBinary := filepath.Join(selected, "sbin", "webctl")
+	for _, entry := range []struct{ path, source string }{
+		{path: filepath.Join(versionDir, "libexec", "webd"), source: webdSource},
+		{path: filepath.Join(versionDir, "sbin", "webctl"), source: webctlSource},
+	} {
+		file, planErr := planInstallBinary(entry.path, entry.source)
+		if planErr != nil {
+			return nil, "", planErr
 		}
-		resolvedTarget = filepath.Clean(resolvedTarget)
-		if resolvedTarget == newestVersionDir {
-			needsLinkUpdate = false
+		if file == nil {
+			continue
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", "", fmt.Errorf("read current symlink %s: %w", currentLink, err)
-	}
-
-	if needsLinkUpdate {
-		relTarget, err := filepath.Rel(filepath.Dir(currentLink), newestVersionDir)
-		if err != nil {
-			return "", "", fmt.Errorf("compute relative path for current symlink: %w", err)
-		}
-		// Atomically place the symlink via a temp-name rename to avoid the
-		// TOCTOU window between removing the old link and creating the new one.
-		tmpLink := fmt.Sprintf("%s.symtmp%d", currentLink, os.Getpid())
-		if err := os.Symlink(relTarget, tmpLink); err != nil {
-			return "", "", fmt.Errorf("create temp symlink for %s: %w", currentLink, err)
-		}
-		if err := os.Rename(tmpLink, currentLink); err != nil {
-			_ = os.Remove(tmpLink)
-			return "", "", fmt.Errorf("atomic replace current symlink %s -> %s: %w", currentLink, relTarget, err)
+		files = append(files, *file)
+		if entry.path == completionBinary {
+			completionBinary = entry.source
 		}
 	}
+	link, err := planCurrentVersionLink(root, selected)
+	if err != nil {
+		return nil, "", err
+	}
+	if link != nil {
+		files = append(files, *link)
+	}
+	return files, completionBinary, nil
+}
 
-	return versionWebdPath, versionWebctlPath, nil
+func selectSetupVersion(root, selected string) (string, error) {
+	dirs, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("read install root %s: %w", root, err)
+	}
+	for _, entry := range dirs {
+		if !entry.IsDir() || !looksLikeVersion(entry.Name()) || entry.Name() <= filepath.Base(selected) {
+			continue
+		}
+		// A partial or interrupted install must not become current.
+		dir := filepath.Join(root, entry.Name())
+		if isInstalledExecutable(filepath.Join(dir, "libexec", "webd")) &&
+			isInstalledExecutable(filepath.Join(dir, "sbin", "webctl")) {
+			selected = dir
+		}
+	}
+	return selected, nil
+}
+
+func planInstallBinary(path, source string) (*managedFile, error) {
+	info, err := statSetupRegularFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if info != nil {
+		if info.Mode().Perm()&0o100 == 0 || info.Size() == 0 {
+			return nil, fmt.Errorf("installed binary %s is empty or not executable", path)
+		}
+		return nil, nil
+	}
+	sourceInfo, err := os.Stat(source)
+	if err != nil {
+		return nil, fmt.Errorf("stat installation binary %s: %w", source, err)
+	}
+	if !sourceInfo.Mode().IsRegular() || sourceInfo.Mode().Perm()&0o100 == 0 || sourceInfo.Size() == 0 {
+		return nil, fmt.Errorf("installation source %s is not a nonempty executable file", source)
+	}
+	data, err := os.ReadFile(source) //nolint:gosec // Root setup stages the validated executable from its installation source.
+	if err != nil {
+		return nil, fmt.Errorf("read installation binary %s: %w", source, err)
+	}
+	return &managedFile{
+		path: path, data: data, mode: 0o755, uid: os.Geteuid(), gid: os.Getegid(), createOnly: true,
+	}, nil
+}
+
+func planCurrentVersionLink(root, selected string) (*managedFile, error) {
+	link := filepath.Join(root, "current")
+	info, err := os.Lstat(link)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat current symlink %s: %w", link, err)
+	}
+	if info != nil {
+		target, readErr := os.Readlink(link)
+		if readErr != nil {
+			return nil, fmt.Errorf("read current symlink %s: %w", link, readErr)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(root, target)
+		}
+		if filepath.Clean(target) == selected {
+			return nil, nil
+		}
+	}
+	return &managedFile{
+		path: link, linkTarget: filepath.Base(selected), createOnly: info == nil, expected: info,
+	}, nil
+}
+
+func isInstalledExecutable(path string) bool {
+	info, err := statSetupRegularFile(path)
+	return err == nil && info != nil && info.Mode().Perm()&0o100 != 0 && info.Size() > 0
+}
+
+func statSetupRegularFile(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return info, nil
 }
 
 func resolveInstallSourceBinaries() (string, string, error) {
@@ -619,38 +686,6 @@ func buildVersionDirName() (string, error) {
 	return strings.TrimPrefix(vs, "v"), nil
 }
 
-func newestInstalledVersionDir(root string) (string, error) {
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return "", fmt.Errorf("read install root %s: %w", root, err)
-	}
-
-	type versionDir struct {
-		name     string
-		fullPath string
-	}
-
-	versions := make([]versionDir, 0)
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == "current" || !looksLikeVersion(name) {
-			continue
-		}
-		if !entry.IsDir() {
-			continue
-		}
-		versions = append(versions, versionDir{name: name, fullPath: filepath.Join(root, name)})
-	}
-	if len(versions) == 0 {
-		return "", fmt.Errorf("no installed version directories found under %s", root)
-	}
-
-	sort.Slice(versions, func(i, j int) bool {
-		return cmp.Compare(versions[i].name, versions[j].name) > 0
-	})
-	return versions[0].fullPath, nil
-}
-
 func looksLikeVersion(name string) bool {
 	// Expected: <semver>-<YYYYMMDD>-<hhmmss>.<commitSha>
 	// e.g. 0.1.1-20260319-143022.abc1234
@@ -678,116 +713,176 @@ func looksLikeVersion(name string) bool {
 	return err == nil
 }
 
-func copyFile(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
+func planSetupAccounts(passwdPath, groupPath string) ([]managedFile, int, error) {
+	passwd, err := readSetupAccountFile(passwdPath, 7)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	defer in.Close()
-
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	groups, err := readSetupAccountFile(groupPath, 4)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	defer out.Close()
-
-	if _, err := io.Copy(out, in); err != nil {
-		return err
+	gid, err := groups.ensureGroup(defaultServiceGroup)
+	if err != nil {
+		return nil, 0, err
 	}
-	return out.Close()
+	if err := passwd.ensureUser(defaultServiceUser, gid); err != nil {
+		return nil, 0, err
+	}
+	if _, err := groups.ensureGroup("tlskey"); err != nil {
+		return nil, 0, err
+	}
+	tlsIndex := groups.indices["tlskey"]
+	fields := strings.Split(groups.lines[tlsIndex], ":")
+	members := strings.FieldsFunc(fields[3], func(r rune) bool { return r == ',' })
+	if !slices.Contains(members, defaultServiceUser) {
+		members = append(members, defaultServiceUser)
+		slices.Sort(members)
+		fields[3] = strings.Join(members, ",")
+		groups.lines[tlsIndex] = strings.Join(fields, ":")
+		groups.changed = true
+	}
+	files := make([]managedFile, 0, 2)
+	// Publish group IDs before the passwd entry that may reference them.
+	for _, file := range []*setupAccountFile{groups, passwd} {
+		if file.changed {
+			file.dest.data = []byte(strings.Join(file.lines, "\n") + "\n")
+			files = append(files, file.dest)
+		}
+	}
+	return files, gid, nil
 }
 
-func ensureGroupExists(name string, preferredGID int) (gid int, created bool, err error) {
-	groups, err := readGroupFile()
-	if err != nil {
-		return 0, false, err
-	}
-	for _, entry := range groups {
-		if entry.name == name {
-			return entry.gid, false, nil
-		}
-	}
-
-	gid = preferredGID
-	if gid < 0 {
-		gid, err = nextAvailableSystemID(groupsToIDs(groups), webdMinUID, webdMaxUID)
-		if err != nil {
-			return 0, false, err
-		}
-	}
-	line := fmt.Sprintf("%s:x:%d:\n", name, gid)
-	if err := appendUniqueLine("/etc/group", line); err != nil {
-		return 0, false, err
-	}
-	return gid, true, nil
+type setupAccountFile struct {
+	dest    managedFile
+	lines   []string
+	indices map[string]int
+	ids     map[int]struct{}
+	changed bool
 }
 
-func ensureUserExists(name string, primaryGID int) (uid int, gid int, created bool, uidChanged bool, err error) {
-	passwd, err := readPasswdFile()
+func readSetupAccountFile(path string, fieldCount int) (*setupAccountFile, error) {
+	info, err := statSetupRegularFile(path)
 	if err != nil {
-		return 0, 0, false, false, err
+		return nil, err
 	}
-	for _, entry := range passwd {
-		if entry.name != name {
-			continue
-		}
-		if entry.uid >= webdMinUID && entry.uid <= webdMaxUID {
-			return entry.uid, entry.gid, false, false, nil
-		}
-
-		newUID, allocErr := nextAvailableSystemID(passwdToUIDs(passwd), webdMinUID, webdMaxUID)
-		if allocErr != nil {
-			return 0, 0, false, false, allocErr
-		}
-		if err := rewritePasswdUID(name, newUID); err != nil {
-			return 0, 0, false, false, err
-		}
-		return newUID, entry.gid, false, true, nil
+	if info == nil {
+		return nil, fmt.Errorf("account database %s is missing", path)
 	}
-
-	uid, err = nextAvailableSystemID(passwdToUIDs(passwd), webdMinUID, webdMaxUID)
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("cannot determine ownership of %s", path)
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // Setup reads the fixed passwd/group databases after a regular-file check.
 	if err != nil {
-		return 0, 0, false, false, err
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	line := fmt.Sprintf("%s:x:%d:%d::/nonexistent:/usr/sbin/nologin\n", name, uid, primaryGID)
-	if err := appendUniqueLine("/etc/passwd", line); err != nil {
-		return 0, 0, false, false, err
+	db := &setupAccountFile{
+		dest:    managedFile{path: path, mode: info.Mode(), uid: int(stat.Uid), gid: int(stat.Gid), expected: info, keepLabel: true},
+		lines:   strings.Split(strings.TrimSuffix(string(data), "\n"), "\n"),
+		indices: make(map[string]int),
+		ids:     make(map[int]struct{}),
 	}
-	return uid, primaryGID, true, false, nil
+	if err := db.indexAccounts(path, fieldCount); err != nil {
+		return nil, err
+	}
+	return db, nil
 }
 
-func ensureUserInGroup(userName, groupName string) (bool, error) {
-	groups, err := readGroupFile()
-	if err != nil {
-		return false, err
-	}
-
-	updated := false
-	for i := range groups {
-		if groups[i].name != groupName {
-			continue
-		}
-		for _, member := range groups[i].members {
-			if member == userName {
-				return false, nil
+func (db *setupAccountFile) indexAccounts(path string, fieldCount int) error {
+	for i, line := range db.lines {
+		fields := strings.Split(line, ":")
+		isManaged := isManagedSetupAccount(fields[0])
+		if len(fields) != fieldCount {
+			if isManaged {
+				return fmt.Errorf("invalid managed account %q in %s", fields[0], path)
 			}
+			continue
 		}
-		groups[i].members = append(groups[i].members, userName)
-		sort.Strings(groups[i].members)
-		updated = true
-		break
+		id, err := strconv.Atoi(fields[2])
+		if err != nil || id < 0 {
+			if isManaged {
+				return fmt.Errorf("invalid managed account id for %q in %s", fields[0], path)
+			}
+			continue
+		}
+		db.ids[id] = struct{}{}
+		if _, seen := db.indices[fields[0]]; !seen {
+			db.indices[fields[0]] = i
+		} else if isManaged {
+			return fmt.Errorf("duplicate managed account %q in %s", fields[0], path)
+		}
 	}
-	if !updated {
-		return false, fmt.Errorf("group %s not found", groupName)
-	}
+	return nil
+}
 
-	if err := writeGroupFile(groups); err != nil {
-		return false, err
+func isManagedSetupAccount(name string) bool {
+	return name == defaultServiceUser || name == defaultServiceGroup || name == "tlskey"
+}
+
+func (db *setupAccountFile) ensureGroup(name string) (int, error) {
+	if i, ok := db.indices[name]; ok {
+		gid, err := strconv.Atoi(strings.Split(db.lines[i], ":")[2])
+		if err != nil {
+			return 0, fmt.Errorf("parse gid for %s: %w", name, err)
+		}
+		return gid, nil
 	}
-	return true, nil
+	gid, err := db.allocateID()
+	if err != nil {
+		return 0, err
+	}
+	db.append(name, fmt.Sprintf("%s:x:%d:", name, gid))
+	return gid, nil
+}
+
+func (db *setupAccountFile) ensureUser(name string, gid int) error {
+	if i, ok := db.indices[name]; ok {
+		return db.ensureExistingUser(i, name, gid)
+	}
+	uid, err := db.allocateID()
+	if err != nil {
+		return err
+	}
+	db.append(name, fmt.Sprintf("%s:x:%d:%d::/nonexistent:/usr/sbin/nologin", name, uid, gid))
+	return nil
+}
+
+func (db *setupAccountFile) ensureExistingUser(index int, name string, gid int) error {
+	fields := strings.Split(db.lines[index], ":")
+	if fields[3] != strconv.Itoa(gid) {
+		return fmt.Errorf("service user %s primary gid=%s does not match expected gid=%d", name, fields[3], gid)
+	}
+	uid, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return fmt.Errorf("parse uid for %s: %w", name, err)
+	}
+	if uid >= webdMinUID && uid <= webdMaxUID {
+		return nil
+	}
+	uid, err = db.allocateID()
+	if err != nil {
+		return err
+	}
+	fields[2] = strconv.Itoa(uid)
+	db.lines[index] = strings.Join(fields, ":")
+	db.changed = true
+	return nil
+}
+
+func (db *setupAccountFile) append(name, line string) {
+	db.indices[name] = len(db.lines)
+	db.lines = append(db.lines, line)
+	db.changed = true
+}
+
+func (db *setupAccountFile) allocateID() (int, error) {
+	id, err := nextAvailableSystemID(db.ids, webdMinUID, webdMaxUID)
+	if err != nil {
+		return 0, err
+	}
+	db.ids[id] = struct{}{}
+	return id, nil
 }
 
 func validateServiceIdentity(userName, primaryGroupName, tlsGroupName string) error {
@@ -824,184 +919,6 @@ func validateServiceIdentity(userName, primaryGroupName, tlsGroupName string) er
 		}
 	}
 	return fmt.Errorf("service user %s is not a member of group %s (gid=%s)", userName, tlsGroupName, tlsGroup.Gid)
-}
-
-func validateAccountDatabases(userName, tlsGroupName string) error {
-	passwd, err := readPasswdFile()
-	if err != nil {
-		return err
-	}
-	groups, err := readGroupFile()
-	if err != nil {
-		return err
-	}
-
-	var userEntry *passwdEntry
-	for i := range passwd {
-		if passwd[i].name == userName {
-			userEntry = &passwd[i]
-			break
-		}
-	}
-	if userEntry == nil {
-		return fmt.Errorf("user %s missing from /etc/passwd", userName)
-	}
-	if userEntry.uid < webdMinUID || userEntry.uid > webdMaxUID {
-		return fmt.Errorf("user %s has uid %d outside allowed range %d-%d", userName, userEntry.uid, webdMinUID, webdMaxUID)
-	}
-
-	primaryGroupOK := false
-	tlsGroupOK := false
-	for _, entry := range groups {
-		if entry.name == userName && entry.gid == userEntry.gid {
-			primaryGroupOK = true
-		}
-		if entry.name == tlsGroupName {
-			for _, member := range entry.members {
-				if member == userName {
-					tlsGroupOK = true
-					break
-				}
-			}
-		}
-	}
-	if !primaryGroupOK {
-		return fmt.Errorf("primary group %s missing or gid mismatch for user %s", userName, userName)
-	}
-	if !tlsGroupOK {
-		return fmt.Errorf("group %s does not list user %s as a member", tlsGroupName, userName)
-	}
-	return nil
-}
-
-func readPasswdFile() ([]passwdEntry, error) {
-	data, err := os.ReadFile("/etc/passwd")
-	if err != nil {
-		return nil, fmt.Errorf("read /etc/passwd: %w", err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	entries := make([]passwdEntry, 0, len(lines))
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		parts := strings.Split(line, ":")
-		if len(parts) < 4 {
-			continue
-		}
-		uid, err := strconv.Atoi(parts[2])
-		if err != nil {
-			continue
-		}
-		gid, err := strconv.Atoi(parts[3])
-		if err != nil {
-			continue
-		}
-		entries = append(entries, passwdEntry{name: parts[0], uid: uid, gid: gid})
-	}
-	return entries, nil
-}
-
-func readGroupFile() ([]groupEntry, error) {
-	data, err := os.ReadFile("/etc/group")
-	if err != nil {
-		return nil, fmt.Errorf("read /etc/group: %w", err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	entries := make([]groupEntry, 0, len(lines))
-	for _, line := range lines {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		parts := strings.Split(line, ":")
-		if len(parts) < 4 {
-			continue
-		}
-		gid, err := strconv.Atoi(parts[2])
-		if err != nil {
-			continue
-		}
-		members := []string{}
-		if parts[3] != "" {
-			members = strings.Split(parts[3], ",")
-		}
-		entries = append(entries, groupEntry{name: parts[0], gid: gid, members: members})
-	}
-	return entries, nil
-}
-
-func writeGroupFile(entries []groupEntry) error {
-	lines := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		lines = append(lines, fmt.Sprintf("%s:x:%d:%s", entry.name, entry.gid, strings.Join(entry.members, ",")))
-	}
-	content := strings.Join(lines, "\n") + "\n"
-	if err := os.WriteFile("/etc/group", []byte(content), 0o644); err != nil {
-		return fmt.Errorf("write /etc/group: %w", err)
-	}
-	return nil
-}
-
-func appendUniqueLine(path, line string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	if strings.Contains(string(data), line) {
-		return nil
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		return fmt.Errorf("open %s for append: %w", path, err)
-	}
-	defer f.Close()
-	if _, err := f.WriteString(line); err != nil {
-		return fmt.Errorf("append %s: %w", path, err)
-	}
-	return nil
-}
-
-func rewritePasswdUID(userName string, newUID int) error {
-	data, err := os.ReadFile("/etc/passwd")
-	if err != nil {
-		return fmt.Errorf("read /etc/passwd: %w", err)
-	}
-	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	updated := false
-	for i, line := range lines {
-		parts := strings.Split(line, ":")
-		if len(parts) != 7 || parts[0] != userName {
-			continue
-		}
-		parts[2] = strconv.Itoa(newUID)
-		lines[i] = strings.Join(parts, ":")
-		updated = true
-		break
-	}
-	if !updated {
-		return fmt.Errorf("user %s not found in /etc/passwd", userName)
-	}
-	content := strings.Join(lines, "\n") + "\n"
-	if err := os.WriteFile("/etc/passwd", []byte(content), 0o644); err != nil {
-		return fmt.Errorf("write /etc/passwd: %w", err)
-	}
-	return nil
-}
-
-func passwdToUIDs(entries []passwdEntry) map[int]struct{} {
-	ids := make(map[int]struct{}, len(entries))
-	for _, entry := range entries {
-		ids[entry.uid] = struct{}{}
-	}
-	return ids
-}
-
-func groupsToIDs(entries []groupEntry) map[int]struct{} {
-	ids := make(map[int]struct{}, len(entries))
-	for _, entry := range entries {
-		ids[entry.gid] = struct{}{}
-	}
-	return ids
 }
 
 func nextAvailableSystemID(used map[int]struct{}, minID, maxID int) (int, error) {

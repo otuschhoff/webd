@@ -6,6 +6,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -46,6 +47,7 @@ type LetsEncryptConfig struct {
 	CertPath     string  `json:"cert_path"`
 	KeyPath      string  `json:"key_path"`
 	Deploy       bool    `json:"deploy"`
+	NoPostfixACL bool    `json:"no_postfix_acl,omitempty"`
 	Reload       Options `json:"reload"`
 }
 
@@ -58,157 +60,112 @@ func defaultLetsEncryptTimerOptions() LetsEncryptTimerOptions {
 	}
 }
 
-func runLetsEncryptTimerAdd(opts LetsEncryptTimerOptions) error {
-	if err := ensureLetsEncryptTimerRoot("add"); err != nil {
-		return err
-	}
-
-	intervalDuration, err := parseLetsEncryptTimerDuration(opts.Interval)
-	if err != nil {
-		return fmt.Errorf("parse interval %q: %w", opts.Interval, err)
-	}
-	if _, err := parseLetsEncryptTimerDuration(opts.RenewBefore); err != nil {
-		return fmt.Errorf("parse renew-before %q: %w", opts.RenewBefore, err)
-	}
-
-	if fileExists(letsEncryptTimerUnitPath) || fileExists(letsEncryptTimerServicePath) || fileExists(opts.ConfigFile) {
-		return fmt.Errorf("letsencrypt-timer is already installed; run `webctl letsencrypt-timer modify` or `webctl letsencrypt-timer list`")
-	}
-
-	serviceContent := buildLetsEncryptTimerServiceUnit(opts.ConfigFile)
-	timerContent := buildLetsEncryptTimerUnit(int64(intervalDuration / time.Second))
-
-	if _, err := ensureUnitFileIfAbsent(letsEncryptTimerServicePath, serviceContent); err != nil {
-		return err
-	}
-	if _, err := ensureUnitFileIfAbsent(letsEncryptTimerUnitPath, timerContent); err != nil {
-		return err
-	}
-
-	cfg := letsEncryptTimerConfigFromOptions(opts)
-	if _, err := writeLetsEncryptTimerConfig(opts.ConfigFile, cfg, false); err != nil {
-		return err
-	}
-
-	if err := daemonReload(); err != nil {
-		return err
-	}
-	fmt.Println("systemd daemon-reload completed")
-
-	if _, err := runSystemctl("enable", "--now", letsEncryptTimerUnitName); err != nil {
-		return err
-	}
-	fmt.Printf("enabled and started %s\n", letsEncryptTimerUnitName)
-
-	return runLetsEncryptTimerList()
+func runLetsEncryptTimerAdd(out io.Writer, opts LetsEncryptTimerOptions) error {
+	return configureLetsEncryptTimer(out, opts, true)
 }
 
-func runLetsEncryptTimerModify(opts LetsEncryptTimerOptions) error {
-	if err := ensureLetsEncryptTimerRoot("modify"); err != nil {
+func runLetsEncryptTimerModify(out io.Writer, opts LetsEncryptTimerOptions) error {
+	return configureLetsEncryptTimer(out, opts, false)
+}
+
+func configureLetsEncryptTimer(out io.Writer, opts LetsEncryptTimerOptions, add bool) error {
+	action := "modify"
+	if add {
+		action = "add"
+	}
+	if err := ensureLetsEncryptTimerRoot(action); err != nil {
 		return err
 	}
-
-	intervalDuration, err := parseLetsEncryptTimerDuration(opts.Interval)
-	if err != nil {
-		return fmt.Errorf("parse interval %q: %w", opts.Interval, err)
-	}
-	if _, err := parseLetsEncryptTimerDuration(opts.RenewBefore); err != nil {
-		return fmt.Errorf("parse renew-before %q: %w", opts.RenewBefore, err)
-	}
-
-	if !fileExists(letsEncryptTimerUnitPath) {
-		return fmt.Errorf("timer %s is not installed; run `webctl letsencrypt-timer add` first", letsEncryptTimerUnitName)
-	}
-
-	serviceChanged, err := writeUnitFileIfChanged(letsEncryptTimerServicePath, buildLetsEncryptTimerServiceUnit(opts.ConfigFile))
-	if err != nil {
+	target := acmeTimerInstall{timer: letsEncryptTimerUnitPath, service: letsEncryptTimerServicePath, systemctl: runSystemctl}
+	if err := target.install(opts, add); err != nil {
 		return err
 	}
-	timerChanged, err := writeUnitFileIfChanged(letsEncryptTimerUnitPath, buildLetsEncryptTimerUnit(int64(intervalDuration/time.Second)))
-	if err != nil {
+	if err := printCommandOutput(out, "systemd daemon-reload completed\n"); err != nil {
 		return err
 	}
+	message := "updated %s configuration and restarted timer\n"
+	if add {
+		message = "enabled and started %s\n"
+	}
+	if err := printCommandOutput(out, message, letsEncryptTimerUnitName); err != nil {
+		return err
+	}
+	return runLetsEncryptTimerList(out)
+}
 
+type acmeTimerInstall struct {
+	timer, service string
+	systemctl      func(...string) (string, error)
+}
+
+func (t acmeTimerInstall) install(opts LetsEncryptTimerOptions, add bool) error {
 	cfg := letsEncryptTimerConfigFromOptions(opts)
-	configChanged, err := writeLetsEncryptTimerConfig(opts.ConfigFile, cfg, true)
-	if err != nil {
+	if err := validateLetsEncryptTimerConfig(cfg); err != nil {
 		return err
 	}
-
-	if serviceChanged || timerChanged || configChanged {
-		if err := daemonReload(); err != nil {
-			return err
+	interval, err := parseLetsEncryptTimerDuration(cfg.Interval)
+	if err != nil {
+		return fmt.Errorf("parse interval %q: %w", cfg.Interval, err)
+	}
+	if opts.ConfigFile == "" || strings.ContainsAny(opts.ConfigFile, "\x00\r\n\t") {
+		return errors.New("invalid timer config path")
+	}
+	configPath, err := filepath.Abs(opts.ConfigFile)
+	if err != nil {
+		return fmt.Errorf("resolve timer config path: %w", err)
+	}
+	if !add {
+		if _, statErr := os.Lstat(t.timer); statErr != nil {
+			return fmt.Errorf("inspect installed timer (run letsencrypt-timer add first if absent): %w", statErr)
 		}
-		fmt.Println("systemd daemon-reload completed")
 	}
-
-	if _, err := runSystemctl("enable", "--now", letsEncryptTimerUnitName); err != nil {
+	body, err := marshalLetsEncryptTimerConfig(cfg)
+	if err != nil {
 		return err
 	}
-	if _, err := runSystemctl("restart", letsEncryptTimerUnitName); err != nil {
-		return err
+	files := []managedFile{
+		{path: configPath, data: body, mode: 0o640, uid: -1, gid: -1, createOnly: add},
+		{path: t.service, data: []byte(buildLetsEncryptTimerServiceUnit(configPath)), mode: 0o644, uid: -1, gid: -1, createOnly: add},
+		{path: t.timer, data: []byte(buildLetsEncryptTimerUnit(int64(interval / time.Second))), mode: 0o644, uid: -1, gid: -1, createOnly: add},
 	}
-
-	if serviceChanged || timerChanged || configChanged {
-		fmt.Printf("updated %s configuration and restarted timer\n", letsEncryptTimerUnitName)
-	} else {
-		fmt.Printf("timer %s already matches requested settings\n", letsEncryptTimerUnitName)
-	}
-
-	return runLetsEncryptTimerList()
+	return installManagedTimer(files, letsEncryptTimerUnitName, !add, t.systemctl)
 }
 
-func runLetsEncryptTimerDelete() error {
+func runLetsEncryptTimerDelete(out io.Writer) error {
 	if err := ensureLetsEncryptTimerRoot("delete"); err != nil {
 		return err
 	}
 
-	if _, err := runSystemctl("disable", "--now", letsEncryptTimerUnitName); err != nil && !isUnitNotFoundError(err) {
+	paths := []string{letsEncryptTimerUnitPath, letsEncryptTimerServicePath, letsEncryptTimerConfigPath}
+	removed, err := deleteManagedTimer(paths, letsEncryptTimerUnitName, runSystemctl)
+	if err != nil {
 		return err
 	}
-
-	removedAny := false
-	for _, path := range []string{letsEncryptTimerUnitPath, letsEncryptTimerServicePath, letsEncryptTimerConfigPath} {
-		if err := os.Remove(path); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return fmt.Errorf("remove %s: %w", path, err)
-		}
-		removedAny = true
-		fmt.Printf("removed %s\n", path)
+	if removed {
+		return printCommandOutput(out, "letsencrypt-timer files removed; systemd daemon-reload completed\n")
 	}
-
-	if removedAny {
-		if err := daemonReload(); err != nil {
-			return err
-		}
-		fmt.Println("systemd daemon-reload completed")
-	} else {
-		fmt.Println("letsencrypt-timer files were already absent")
-	}
-
-	return nil
+	return printCommandOutput(out, "letsencrypt-timer files were already absent\n")
 }
 
-func runLetsEncryptTimerList() error {
-	fmt.Printf("timer unit: %s\n", letsEncryptTimerUnitPath)
-	fmt.Printf("service unit: %s\n", letsEncryptTimerServicePath)
-	fmt.Printf("config file: %s\n", letsEncryptTimerConfigPath)
+func runLetsEncryptTimerList(out io.Writer) error {
+	var report strings.Builder
+	fmt.Fprintf(&report, "timer unit: %s\n", letsEncryptTimerUnitPath)
+	fmt.Fprintf(&report, "service unit: %s\n", letsEncryptTimerServicePath)
+	fmt.Fprintf(&report, "config file: %s\n", letsEncryptTimerConfigPath)
 
 	timerExists := fileExists(letsEncryptTimerUnitPath)
 	serviceExists := fileExists(letsEncryptTimerServicePath)
 	configExists := fileExists(letsEncryptTimerConfigPath)
-	fmt.Printf("timer file exists: %t\n", timerExists)
-	fmt.Printf("service file exists: %t\n", serviceExists)
-	fmt.Printf("config file exists: %t\n", configExists)
+	fmt.Fprintf(&report, "timer file exists: %t\n", timerExists)
+	fmt.Fprintf(&report, "service file exists: %t\n", serviceExists)
+	fmt.Fprintf(&report, "config file exists: %t\n", configExists)
 
 	if timerExists {
-		interval, err := configuredReloadTimerInterval(letsEncryptTimerUnitPath)
+		interval, err := configuredACMETimerInterval(letsEncryptTimerUnitPath)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("configured interval: %s\n", interval)
+		fmt.Fprintf(&report, "configured interval: %s\n", interval)
 	}
 
 	if configExists {
@@ -216,23 +173,24 @@ func runLetsEncryptTimerList() error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("renew-before threshold: %s\n", cfg.RenewBefore)
-		fmt.Printf("letsencrypt host: %s\n", displayValue(cfg.LetsEncrypt.Host, "(auto local FQDN)"))
-		fmt.Printf("letsencrypt email: %s\n", displayValue(cfg.LetsEncrypt.Email, "(auto it@<domain>)"))
-		fmt.Printf("letsencrypt directory-url: %s\n", cfg.LetsEncrypt.DirectoryURL)
-		fmt.Printf("letsencrypt challenge-dir: %s\n", cfg.LetsEncrypt.ChallengeDir)
-		fmt.Printf("letsencrypt cert-path: %s\n", cfg.LetsEncrypt.CertPath)
-		fmt.Printf("letsencrypt key-path: %s\n", cfg.LetsEncrypt.KeyPath)
-		fmt.Printf("letsencrypt deploy: %t\n", cfg.LetsEncrypt.Deploy)
-		fmt.Printf("reload config source: %s\n", cfg.LetsEncrypt.Reload.ConfigSource)
-		fmt.Printf("reload http-addr: %s\n", cfg.LetsEncrypt.Reload.HTTPAddr)
-		fmt.Printf("reload https-addr: %s\n", cfg.LetsEncrypt.Reload.HTTPSAddr)
-		fmt.Printf("reload tls-cert dest: %s\n", cfg.LetsEncrypt.Reload.TLSCertDest)
-		fmt.Printf("reload tls-key dest: %s\n", cfg.LetsEncrypt.Reload.TLSKeyDest)
-		fmt.Printf("reload run-user: %s\n", cfg.LetsEncrypt.Reload.RunUser)
+		fmt.Fprintf(&report, "renew-before threshold: %s\n", cfg.RenewBefore)
+		fmt.Fprintf(&report, "letsencrypt host: %s\n", displayValue(cfg.LetsEncrypt.Host, "(auto local FQDN)"))
+		fmt.Fprintf(&report, "letsencrypt email: %s\n", displayValue(cfg.LetsEncrypt.Email, "(auto it@<domain>)"))
+		fmt.Fprintf(&report, "letsencrypt directory-url: %s\n", cfg.LetsEncrypt.DirectoryURL)
+		fmt.Fprintf(&report, "letsencrypt challenge-dir: %s\n", cfg.LetsEncrypt.ChallengeDir)
+		fmt.Fprintf(&report, "letsencrypt cert-path: %s\n", cfg.LetsEncrypt.CertPath)
+		fmt.Fprintf(&report, "letsencrypt key-path: %s\n", cfg.LetsEncrypt.KeyPath)
+		fmt.Fprintf(&report, "letsencrypt deploy: %t\n", cfg.LetsEncrypt.Deploy)
+		fmt.Fprintf(&report, "letsencrypt skip postfix acl: %t\n", cfg.LetsEncrypt.NoPostfixACL)
+		fmt.Fprintf(&report, "reload config source: %s\n", cfg.LetsEncrypt.Reload.ConfigSource)
+		fmt.Fprintf(&report, "reload http-addr: %s\n", cfg.LetsEncrypt.Reload.HTTPAddr)
+		fmt.Fprintf(&report, "reload https-addr: %s\n", cfg.LetsEncrypt.Reload.HTTPSAddr)
+		fmt.Fprintf(&report, "reload tls-cert dest: %s\n", cfg.LetsEncrypt.Reload.TLSCertDest)
+		fmt.Fprintf(&report, "reload tls-key dest: %s\n", cfg.LetsEncrypt.Reload.TLSKeyDest)
+		fmt.Fprintf(&report, "reload run-user: %s\n", cfg.LetsEncrypt.Reload.RunUser)
 	}
 
-	out, err := runSystemctl(
+	status, err := runSystemctl(
 		"show",
 		letsEncryptTimerUnitName,
 		"--property=LoadState",
@@ -240,29 +198,30 @@ func runLetsEncryptTimerList() error {
 		"--property=ActiveState",
 		"--property=SubState",
 		"--property=NextElapseUSecRealtime",
+		"--property=NextElapseUSecMonotonic",
 		"--property=LastTriggerUSec",
 	)
 	if err != nil {
 		if isUnitNotFoundError(err) {
-			fmt.Printf("systemd status: unit %s not loaded\n", letsEncryptTimerUnitName)
-			return nil
+			fmt.Fprintf(&report, "systemd status: unit %s not loaded\n", letsEncryptTimerUnitName)
+			return printCommandOutput(out, "%s", report.String())
 		}
 		return err
 	}
 
-	fmt.Println("systemd state:")
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+	report.WriteString("systemd state:\n")
+	for _, line := range strings.Split(strings.TrimSpace(status), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
-		fmt.Printf("  %s\n", trimmed)
+		fmt.Fprintf(&report, "  %s\n", trimmed)
 	}
 
-	return nil
+	return printCommandOutput(out, "%s", report.String())
 }
 
-func runLetsEncryptTimerRun(configPath string) error {
+func runLetsEncryptTimerRun(out, logOut io.Writer, configPath string) error {
 	if err := ensureLetsEncryptTimerRoot("run"); err != nil {
 		return err
 	}
@@ -293,25 +252,32 @@ func runLetsEncryptTimerRun(configPath string) error {
 	if err == nil {
 		remaining := time.Until(notAfter)
 		if remaining > threshold {
-			fmt.Printf("certificate at %s is valid until %s (%s remaining); threshold %s not reached\n", checkCertPath, notAfter.UTC().Format(time.RFC3339), remaining.Round(time.Second), threshold.Round(time.Second))
-			return nil
+			return printCommandOutput(out, "certificate at %s is valid until %s (%s remaining); threshold %s not reached\n",
+				checkCertPath, notAfter.UTC().Format(time.RFC3339), remaining.Round(time.Second), threshold.Round(time.Second))
 		}
-		fmt.Printf("certificate at %s expires at %s (%s remaining), threshold is %s; requesting renewal\n", checkCertPath, notAfter.UTC().Format(time.RFC3339), remaining.Round(time.Second), threshold.Round(time.Second))
+		err = printCommandOutput(out, "certificate at %s expires at %s (%s remaining), threshold is %s; requesting renewal\n",
+			checkCertPath, notAfter.UTC().Format(time.RFC3339), remaining.Round(time.Second), threshold.Round(time.Second))
 	} else {
-		fmt.Printf("could not read existing certificate at %s (%v); requesting renewal\n", checkCertPath, err)
+		err = printCommandOutput(out, "could not read existing certificate at %s (%v); requesting renewal\n", checkCertPath, err)
 	}
+	if err != nil {
+		return err
+	}
+	return runLetsEncrypt(logOut, cfg.LetsEncrypt.options())
+}
 
-	opts := LetsEncryptOptions{
-		Host:         cfg.LetsEncrypt.Host,
-		Email:        cfg.LetsEncrypt.Email,
-		DirectoryURL: cfg.LetsEncrypt.DirectoryURL,
-		ChallengeDir: cfg.LetsEncrypt.ChallengeDir,
-		CertPath:     cfg.LetsEncrypt.CertPath,
-		KeyPath:      cfg.LetsEncrypt.KeyPath,
-		Deploy:       cfg.LetsEncrypt.Deploy,
-		Reload:       cfg.LetsEncrypt.Reload,
+func configuredACMETimerInterval(path string) (string, error) {
+	//nolint:gosec // This reads the installed timer unit at the managed systemd path.
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read timer unit %s: %w", path, err)
 	}
-	return RunLetsEncrypt(opts)
+	for line := range strings.SplitSeq(string(content), "\n") {
+		if strings.TrimSpace(line) == "OnCalendar=daily" {
+			return "daily", nil
+		}
+	}
+	return configuredReloadTimerInterval(path)
 }
 
 func ensureLetsEncryptTimerRoot(action string) error {
@@ -333,18 +299,39 @@ func letsEncryptTimerConfigFromOptions(opts LetsEncryptTimerOptions) letsEncrypt
 			CertPath:     strings.TrimSpace(opts.LetsEncrypt.CertPath),
 			KeyPath:      strings.TrimSpace(opts.LetsEncrypt.KeyPath),
 			Deploy:       opts.LetsEncrypt.Deploy,
+			NoPostfixACL: opts.LetsEncrypt.NoPostfixACL,
 			Reload:       opts.LetsEncrypt.Reload,
 		},
 	}
 }
 
-func writeLetsEncryptTimerConfig(path string, cfg letsEncryptTimerConfig, allowReplace bool) (bool, error) {
+func (cfg LetsEncryptConfig) options() LetsEncryptOptions {
+	return LetsEncryptOptions(cfg)
+}
+
+func validateLetsEncryptTimerConfig(cfg letsEncryptTimerConfig) error {
+	if _, err := parseLetsEncryptTimerDuration(cfg.Interval); err != nil {
+		return fmt.Errorf("parse interval %q: %w", cfg.Interval, err)
+	}
+	if _, err := parseLetsEncryptTimerDuration(cfg.RenewBefore); err != nil {
+		return fmt.Errorf("parse renew-before %q: %w", cfg.RenewBefore, err)
+	}
+	return validateLetsEncryptOptions(cfg.LetsEncrypt.options())
+}
+
+func marshalLetsEncryptTimerConfig(cfg letsEncryptTimerConfig) ([]byte, error) {
 	body, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return false, fmt.Errorf("marshal letsencrypt timer config: %w", err)
+		return nil, fmt.Errorf("marshal letsencrypt timer config: %w", err)
 	}
-	body = append(body, '\n')
+	return append(body, '\n'), nil
+}
 
+func writeLetsEncryptTimerConfig(path string, cfg letsEncryptTimerConfig, allowReplace bool) (bool, error) {
+	body, err := marshalLetsEncryptTimerConfig(cfg)
+	if err != nil {
+		return false, err
+	}
 	if !allowReplace {
 		if _, err := os.Stat(path); err == nil {
 			return false, fmt.Errorf("config %s already exists", path)
@@ -386,10 +373,13 @@ func loadLetsEncryptTimerConfig(path string) (letsEncryptTimerConfig, error) {
 	if strings.TrimSpace(cfg.LetsEncrypt.ChallengeDir) == "" {
 		cfg.LetsEncrypt.ChallengeDir = defaultLetsEncryptOptions().ChallengeDir
 	}
-	if strings.TrimSpace(cfg.LetsEncrypt.Reload.ConfigSource) == "" {
+	if cfg.LetsEncrypt.Reload == (Options{}) {
 		cfg.LetsEncrypt.Reload = defaultLetsEncryptOptions().Reload
 	}
 
+	if err := validateLetsEncryptTimerConfig(cfg); err != nil {
+		return cfg, fmt.Errorf("validate %s: %w", path, err)
+	}
 	return cfg, nil
 }
 
@@ -403,22 +393,29 @@ Type=oneshot
 User=root
 Group=root
 ExecStart=%s letsencrypt-timer run --config-file %s
-`, DefaultWebctlPath, configPath)
+`, DefaultWebctlPath, quoteSystemdArgument(configPath))
+}
+
+func quoteSystemdArgument(arg string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`, `$`, `$$`).Replace(arg) + `"`
 }
 
 func buildLetsEncryptTimerUnit(intervalSeconds int64) string {
+	schedule := "OnCalendar=daily\nPersistent=true"
+	if intervalSeconds != 86400 {
+		schedule = fmt.Sprintf("OnActiveSec=%ds\nOnUnitActiveSec=%ds", intervalSeconds, intervalSeconds)
+	}
 	return fmt.Sprintf(`[Unit]
 Description=Periodic Let's Encrypt renewal threshold check for webd
 Documentation=man:systemd.timer(5)
 
 [Timer]
-OnCalendar=daily
-Persistent=true
+%s
 Unit=%s
 
 [Install]
 WantedBy=timers.target
-`, letsEncryptTimerServiceName)
+`, schedule, letsEncryptTimerServiceName)
 }
 
 func parseLetsEncryptTimerDuration(input string) (time.Duration, error) {
@@ -469,7 +466,7 @@ func parseLetsEncryptTimerDuration(input string) (time.Duration, error) {
 			return 0, fmt.Errorf("unsupported unit %q", unit)
 		}
 
-		if amount > int64((1<<63-1)/int64(mul)) {
+		if amount > int64((1<<63-1-total)/mul) {
 			return 0, fmt.Errorf("duration is too large")
 		}
 		total += time.Duration(amount) * mul

@@ -16,21 +16,29 @@ type LoggerSet struct {
 }
 
 func New(component string, includeAccess bool) (*LoggerSet, error) {
-	return newWithMirror(component, includeAccess, false)
+	return newWithMirror(component, includeAccess, nil)
 }
 
 // NewForCommand creates loggers for command-style execution and mirrors log
 // messages to stdout when not running under systemd.
 func NewForCommand(component string, includeAccess bool) (*LoggerSet, error) {
-	return newWithMirror(component, includeAccess, !runningUnderSystemd())
+	return NewForCommandWithOutput(component, includeAccess, os.Stdout)
 }
 
-func newWithMirror(component string, includeAccess, mirrorStdout bool) (*LoggerSet, error) {
-	opsLogger, opsCloser, err := newLogger(component+"-ops", syslog.LOG_INFO, mirrorStdout)
+// NewForCommandWithOutput mirrors command logs to output when not under systemd.
+func NewForCommandWithOutput(component string, includeAccess bool, output io.Writer) (*LoggerSet, error) {
+	if runningUnderSystemd() {
+		output = nil
+	}
+	return newWithMirror(component, includeAccess, output)
+}
+
+func newWithMirror(component string, includeAccess bool, mirror io.Writer) (*LoggerSet, error) {
+	opsLogger, opsCloser, err := newLogger(component+"-ops", syslog.LOG_INFO, mirror)
 	if err != nil {
 		return nil, err
 	}
-	errLogger, errCloser, err := newLogger(component+"-error", syslog.LOG_ERR, mirrorStdout)
+	errLogger, errCloser, err := newLogger(component+"-error", syslog.LOG_ERR, mirror)
 	if err != nil {
 		_ = opsCloser.Close()
 		return nil, err
@@ -43,7 +51,7 @@ func newWithMirror(component string, includeAccess, mirrorStdout bool) (*LoggerS
 	}
 
 	if includeAccess {
-		accessLogger, accessCloser, accessErr := newLogger(component+"-access", syslog.LOG_INFO, mirrorStdout)
+		accessLogger, accessCloser, accessErr := newLogger(component+"-access", syslog.LOG_INFO, mirror)
 		if accessErr != nil {
 			_ = ls.Close()
 			return nil, accessErr
@@ -65,14 +73,14 @@ func (l *LoggerSet) Close() error {
 	return firstErr
 }
 
-func newLogger(tag string, severity syslog.Priority, mirrorStdout bool) (*log.Logger, io.Closer, error) {
+func newLogger(tag string, severity syslog.Priority, mirror io.Writer) (*log.Logger, io.Closer, error) {
 	writer, err := dialSyslogWriter(syslog.LOG_DAEMON|severity, tag)
 	if err != nil {
 		return nil, nil, err
 	}
 	loggerWriter := io.Writer(writer)
-	if mirrorStdout {
-		loggerWriter = io.MultiWriter(writer, os.Stdout)
+	if mirror != nil {
+		loggerWriter = io.MultiWriter(writer, mirror)
 	}
 	return log.New(loggerWriter, "", 0), writer, nil
 }

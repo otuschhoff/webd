@@ -511,6 +511,9 @@ Duration formats for `--interval` and `--renew-before`:
 - Supports `s`, `min`, `h`, `d`, `w`, `m`.
 - Examples: `12h`, `10d`, `1w`, `2m`, `30min`.
 - In this command, `m` means month (30 days).
+- A one-day interval uses the daily systemd calendar schedule and catches up a missed check when the timer next starts. Other intervals use elapsed time: the first check is scheduled one interval after activation, with no catch-up for time spent powered off. Reapply `letsencrypt-timer modify` to install the intended schedule on an older timer.
+
+The timer validates its saved options before starting issuance. Custom certificate and key destinations must be supplied together and must be distinct. These paths are used by a root command: use administrator-controlled parent directories. The HTTP-01 challenge directory must be under `/run`. If webctl starts an inactive webd for issuance, it attempts to stop it on success or failure; it leaves an already active webd alone. A cleanup error is reported alongside any issuance error.
 
 All `webctl letsencrypt` variables are configurable and stored by the timer:
 
@@ -521,6 +524,7 @@ All `webctl letsencrypt` variables are configurable and stored by the timer:
 - `--cert-path`
 - `--key-path`
 - `--deploy`
+- `--no-postfix-acl`
 
 Examples:
 
@@ -538,6 +542,23 @@ sudo ./bin/webctl letsencrypt-timer modify --interval 2m --renew-before 30d
 ./bin/webctl letsencrypt-timer list
 ```
 
+### Recovering from setup or timer errors
+
+`webctl setup` and timer changes stage managed files before publishing or
+removing them. If publication, removal, or systemd activation fails, webctl
+attempts to restore the previous files and systemd state. Setup includes the
+local account files in this rollback and preserves pre-existing accounts.
+
+Each file replacement is atomic, but the operation as a whole is not a
+transaction. A crash or power loss can leave a mixture of old and new files,
+and directories created during setup can remain after a rollback. Run only one
+setup or timer change at a time, and avoid changing local accounts during
+setup. If rollback fails, preserve any backup paths
+named in the error. Compare the on-disk files with the intended configuration
+before restoring a backup; do not overwrite a newer operator change. After
+restoring unit files, run `systemctl daemon-reload` and check `systemctl status`
+and `systemctl is-enabled` before retrying.
+
 ## Implementation
 
 Project layout:
@@ -554,6 +575,7 @@ Runtime behavior highlights:
   - `webd-error` for fatal/runtime errors
   - `webd-ops` for operational events (startup/load/reload/signal)
   - `webd-access` for per-request access entries
+- `webctl` writes command results and help to stdout and errors to stderr. Commands that do not accept positional arguments reject extras. Help and successful commands exit with status 0; argument and command errors (including reported output write failures) exit with status 1.
 - TLS cert/key and routes are reloaded in-process on `SIGHUP`.
 - Route and certificate reloads are independent. If either fails, `webd` keeps the last working version of that item. At startup, a temporary self-signed certificate is used only if both configured TLS files are absent; an incomplete or invalid pair is a startup error.
 - HTTP and HTTPS allow 10 seconds for inbound request headers and 90 seconds between requests on an idle HTTP keep-alive connection. Upstream dialing has a 30-second budget shared across configured addresses, and upstream response headers have a separate 30-second limit after the request is sent. These limits do not set a deadline on response bodies or an idle or lifetime limit on established WebSockets.

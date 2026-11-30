@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strconv"
@@ -76,7 +77,7 @@ func newConfigCommand(runOpts *server.RunOptions) *cobra.Command {
 		Use:   "list",
 		Short: "List all config entries (normalized YAML)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runConfigList(runOpts.ConfigPath)
+			return runConfigList(runOpts.ConfigPath, cmd.OutOrStdout())
 		},
 	}
 
@@ -89,7 +90,7 @@ func newConfigCommand(runOpts *server.RunOptions) *cobra.Command {
 		Use:   "list",
 		Short: "List all configured routes",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runConfigRouteList(runOpts.ConfigPath)
+			return runConfigRouteList(runOpts.ConfigPath, cmd.OutOrStdout())
 		},
 	}
 
@@ -99,7 +100,7 @@ func newConfigCommand(runOpts *server.RunOptions) *cobra.Command {
 		Short: "Add a new route to source config",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			addOpts.RewriteBaseHrefSet = cmd.Flags().Changed("rewrite-base-href")
-			return runConfigRouteAdd(runOpts.ConfigPath, addOpts)
+			return runConfigRouteAdd(runOpts.ConfigPath, addOpts, cmd.OutOrStdout())
 		},
 	}
 	bindConfigRouteAddFlags(routeAddCmd, &addOpts)
@@ -116,7 +117,7 @@ func newConfigCommand(runOpts *server.RunOptions) *cobra.Command {
 			modOpts.SetRewriteBaseHref = cmd.Flags().Changed("rewrite-base-href")
 			modOpts.SetRewriteLocation = cmd.Flags().Changed("rewrite-location-match") || cmd.Flags().Changed("rewrite-location-replace")
 			modOpts.SetTrustedCA = cmd.Flags().Changed("trusted-ca-name") || cmd.Flags().Changed("trusted-ca-cert-path")
-			return runConfigRouteModify(runOpts.ConfigPath, modOpts)
+			return runConfigRouteModify(runOpts.ConfigPath, modOpts, cmd.OutOrStdout())
 		},
 	}
 	bindConfigRouteModifyFlags(routeModifyCmd, &modOpts)
@@ -126,7 +127,7 @@ func newConfigCommand(runOpts *server.RunOptions) *cobra.Command {
 		Use:   "delete",
 		Short: "Delete an existing route from source config",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runConfigRouteDelete(runOpts.ConfigPath, delOpts)
+			return runConfigRouteDelete(runOpts.ConfigPath, delOpts, cmd.OutOrStdout())
 		},
 	}
 	routeDeleteCmd.Flags().StringVar(&delOpts.Path, "path", delOpts.Path, "Route path to delete")
@@ -174,7 +175,7 @@ func bindConfigRouteModifyFlags(cmd *cobra.Command, opts *configRouteModifyOptio
 	cmd.Flags().BoolVar(&opts.ClearTrustedCA, "clear-trusted-ca", opts.ClearTrustedCA, "Clear trusted_ca")
 }
 
-func runConfigList(path string) error {
+func runConfigList(path string, out io.Writer) error {
 	cfg, err := Load(path)
 	if err != nil {
 		return err
@@ -183,18 +184,19 @@ func runConfigList(path string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Print(ColorizeYAML(pretty, os.Getenv("NO_COLOR") == ""))
-	return nil
+	return printCommandOutput(out, "%s", ColorizeYAML(pretty, os.Getenv("NO_COLOR") == ""))
 }
 
-func runConfigRouteList(path string) error {
+func runConfigRouteList(path string, out io.Writer) error {
 	cfg, err := Load(path)
 	if err != nil {
 		return err
 	}
 
-	tw := tabwriter.NewWriter(os.Stdout, 2, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "INDEX\tPATH\tTYPE\tTARGET\tWS\tALLOWED_IPV4")
+	tw := tabwriter.NewWriter(out, 2, 2, 2, ' ', 0)
+	if err := printCommandOutput(tw, "INDEX\tPATH\tTYPE\tTARGET\tWS\tALLOWED_IPV4\n"); err != nil {
+		return err
+	}
 	for i, r := range cfg.Routes {
 		typeName := "handler"
 		target := strings.TrimSpace(r.Handler)
@@ -211,12 +213,19 @@ func runConfigRouteList(path string) error {
 			}
 		}
 		allowed := strconv.Itoa(len(r.AllowedIPv4))
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", i, strings.TrimSpace(r.Path), typeName, target, ws, allowed)
+		if err := printCommandOutput(
+			tw, "%d\t%s\t%s\t%s\t%s\t%s\n", i, strings.TrimSpace(r.Path), typeName, target, ws, allowed,
+		); err != nil {
+			return err
+		}
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return fmt.Errorf("flush route list: %w", err)
+	}
+	return nil
 }
 
-func runConfigRouteAdd(path string, opts configRouteAddOptions) error {
+func runConfigRouteAdd(path string, opts configRouteAddOptions, out io.Writer) error {
 	cfg, err := Load(path)
 	if err != nil {
 		return err
@@ -231,14 +240,13 @@ func runConfigRouteAdd(path string, opts configRouteAddOptions) error {
 	if err := Validate(cfg); err != nil {
 		return err
 	}
-	if err := writeConfigYAML(path, cfg); err != nil {
+	if err := writeConfigYAML(path, cfg, out); err != nil {
 		return err
 	}
-	fmt.Printf("added route path=%q\n", r.Path)
-	return nil
+	return printCommandOutput(out, "added route path=%q\n", r.Path)
 }
 
-func runConfigRouteDelete(path string, opts configRouteDeleteOptions) error {
+func runConfigRouteDelete(path string, opts configRouteDeleteOptions, out io.Writer) error {
 	cfg, err := Load(path)
 	if err != nil {
 		return err
@@ -257,14 +265,13 @@ func runConfigRouteDelete(path string, opts configRouteDeleteOptions) error {
 	if err := Validate(cfg); err != nil {
 		return err
 	}
-	if err := writeConfigYAML(path, cfg); err != nil {
+	if err := writeConfigYAML(path, cfg, out); err != nil {
 		return err
 	}
-	fmt.Printf("deleted route index=%d path=%q\n", targetIdx, removed.Path)
-	return nil
+	return printCommandOutput(out, "deleted route index=%d path=%q\n", targetIdx, removed.Path)
 }
 
-func runConfigRouteModify(path string, opts configRouteModifyOptions) error {
+func runConfigRouteModify(path string, opts configRouteModifyOptions, out io.Writer) error {
 	cfg, err := Load(path)
 	if err != nil {
 		return err
@@ -275,7 +282,21 @@ func runConfigRouteModify(path string, opts configRouteModifyOptions) error {
 		return err
 	}
 	r := cfg.Routes[targetIdx]
+	if err := applyRouteOptions(&r, opts); err != nil {
+		return err
+	}
 
+	cfg.Routes[targetIdx] = r
+	if err := Validate(cfg); err != nil {
+		return err
+	}
+	if err := writeConfigYAML(path, cfg, out); err != nil {
+		return err
+	}
+	return printCommandOutput(out, "modified route index=%d path=%q\n", targetIdx, r.Path)
+}
+
+func applyRouteOptions(r *Route, opts configRouteModifyOptions) error {
 	if strings.TrimSpace(opts.NewPath) != "" {
 		r.Path = strings.TrimSpace(opts.NewPath)
 	}
@@ -307,6 +328,10 @@ func runConfigRouteModify(path string, opts configRouteModifyOptions) error {
 	if opts.SetInsecure {
 		r.Insecure = opts.Insecure
 	}
+	return applyRouteRewriteAndTrust(r, opts)
+}
+
+func applyRouteRewriteAndTrust(r *Route, opts configRouteModifyOptions) error {
 	if opts.ClearRewriteBaseHref {
 		r.RewriteBaseHref = nil
 	}
@@ -336,14 +361,6 @@ func runConfigRouteModify(path string, opts configRouteModifyOptions) error {
 		r.TrustedCA = &TrustedCA{Name: strings.TrimSpace(opts.TrustedCAName), CertPath: strings.TrimSpace(opts.TrustedCACertPath)}
 	}
 
-	cfg.Routes[targetIdx] = r
-	if err := Validate(cfg); err != nil {
-		return err
-	}
-	if err := writeConfigYAML(path, cfg); err != nil {
-		return err
-	}
-	fmt.Printf("modified route index=%d path=%q\n", targetIdx, r.Path)
 	return nil
 }
 
@@ -449,7 +466,7 @@ func selectRouteIndex(routes []Route, path string, idx int) (int, error) {
 	return idx, nil
 }
 
-func writeConfigYAML(path string, cfg *Config) error {
+func writeConfigYAML(path string, cfg *Config, out io.Writer) error {
 	body, err := yaml.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("marshal yaml config: %w", err)
@@ -459,7 +476,7 @@ func writeConfigYAML(path string, cfg *Config) error {
 		return fmt.Errorf("write config %s: %w", path, err)
 	}
 	if !changed {
-		fmt.Println("config unchanged")
+		return printCommandOutput(out, "config unchanged\n")
 	}
 	return nil
 }

@@ -8,9 +8,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"net/mail"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,16 +57,20 @@ func defaultLetsEncryptOptions() LetsEncryptOptions {
 // RunLetsEncrypt requests a Let's Encrypt certificate using HTTP-01 challenge,
 // stores cert+chain and key on disk, and optionally deploys them to a running webd.
 func RunLetsEncrypt(opts LetsEncryptOptions) error {
-	logs, err := app.NewForCommand("webctl", false)
+	return runLetsEncrypt(os.Stderr, opts)
+}
+
+func runLetsEncrypt(logOut io.Writer, opts LetsEncryptOptions) error {
+	if err := validateLetsEncryptOptions(opts); err != nil {
+		return err
+	}
+	logs, err := app.NewForCommandWithOutput("webctl", false, logOut)
 	if err != nil {
 		return fmt.Errorf("setup syslog loggers: %w", err)
 	}
 	defer func() {
 		_ = logs.Close()
 	}()
-	opsLog := logs.Ops
-	errLog := logs.Error
-
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("letsencrypt requires root to write cert/key paths and challenge files")
 	}
@@ -74,16 +82,17 @@ func RunLetsEncrypt(opts LetsEncryptOptions) error {
 			return fmt.Errorf("resolve local fqdn: %w", err)
 		}
 	}
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return fmt.Errorf("host must not be empty")
-	}
-	if strings.ContainsAny(host, " /\\") {
-		return fmt.Errorf("host contains invalid characters: %q", host)
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if hostErr := validateACMEHost(host); hostErr != nil {
+		return hostErr
 	}
 
 	now := time.Now().UTC()
 	certPath, keyPath, useDefaultLayout, err := resolveLetsEncryptOutputPaths(host, opts.CertPath, opts.KeyPath, now)
+	if err != nil {
+		return err
+	}
+	runUID, runGID, err := lookupRunUser(opts.Reload.RunUser)
 	if err != nil {
 		return err
 	}
@@ -94,36 +103,44 @@ func RunLetsEncrypt(opts LetsEncryptOptions) error {
 		return fmt.Errorf("create key output dir for %s: %w", keyPath, err)
 	}
 
-	runUID, runGID, err := lookupRunUser(opts.Reload.RunUser)
-	if err != nil {
-		return err
-	}
 	if err := ensureChallengeDir(opts.ChallengeDir, runUID, runGID); err != nil {
 		return err
 	}
 
-	// Manage webd service lifecycle for ACME challenge serving
-	webdWasRunning := isWebdServiceRunning()
-	if !webdWasRunning {
-		if err := startWebdService(opsLog); err != nil {
-			return fmt.Errorf("auto-start webd for acme challenge: %w", err)
-		}
-	}
-	// Ensure webd is stopped if we started it, even if there's an error
-	defer func() {
-		if !webdWasRunning && isWebdServiceRunning() {
-			if stopErr := stopWebdService(opsLog); stopErr != nil {
-				errLog.Printf("failed to stop webd service after letsencrypt: %v", stopErr)
-			}
-		}
-	}()
+	return withACMEService(runSystemctl, waitForACMEHTTP, func() error {
+		return issueLetsEncrypt(opts, acmeOutput{
+			host: host, cert: certPath, key: keyPath, defaultLayout: useDefaultLayout,
+			now: now, uid: runUID, gid: runGID,
+		}, logs)
+	})
+}
 
+type acmeOutput struct {
+	host, cert, key string
+	defaultLayout   bool
+	now             time.Time
+	uid, gid        int
+}
+
+func issueLetsEncrypt(opts LetsEncryptOptions, output acmeOutput, logs *app.LoggerSet) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 
+	client, err := registerACMEAccount(ctx, opts, output.host)
+	if err != nil {
+		return err
+	}
+	pair, err := requestACMEPair(ctx, client, opts.ChallengeDir, output)
+	if err != nil {
+		return err
+	}
+	return publishACMEPair(opts, output, logs, pair.cert, pair.key)
+}
+
+func registerACMEAccount(ctx context.Context, opts LetsEncryptOptions, host string) (*acme.Client, error) {
 	acctKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return fmt.Errorf("generate acme account key: %w", err)
+		return nil, fmt.Errorf("generate acme account key: %w", err)
 	}
 	acmeClient := &acme.Client{
 		Key:          acctKey,
@@ -140,87 +157,107 @@ func RunLetsEncrypt(opts LetsEncryptOptions) error {
 		account.Contact = []string{"mailto:" + email}
 	}
 	if _, err := acmeClient.Register(ctx, account, acme.AcceptTOS); err != nil {
-		return fmt.Errorf("register acme account: %w", err)
+		return nil, fmt.Errorf("register acme account: %w", err)
 	}
+	return acmeClient, nil
+}
 
-	order, err := acmeClient.AuthorizeOrder(ctx, acme.DomainIDs(host))
+type acmePair struct {
+	cert, key []byte
+}
+
+func requestACMEPair(ctx context.Context, client *acme.Client, challengeDir string, output acmeOutput) (_ acmePair, result error) {
+	order, err := client.AuthorizeOrder(ctx, acme.DomainIDs(output.host))
 	if err != nil {
-		return fmt.Errorf("create acme order for %q: %w", host, err)
+		return acmePair{}, fmt.Errorf("create acme order for %q: %w", output.host, err)
 	}
 
 	challengeFiles := make([]string, 0, len(order.AuthzURLs))
 	defer func() {
 		for _, p := range challengeFiles {
-			_ = os.Remove(p)
+			if removeErr := os.Remove(p); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				result = errors.Join(result, fmt.Errorf("remove acme challenge %s: %w", p, removeErr))
+			}
 		}
 	}()
 
 	for _, authzURL := range order.AuthzURLs {
-		authz, err := acmeClient.GetAuthorization(ctx, authzURL)
-		if err != nil {
-			return fmt.Errorf("get authorization %s: %w", authzURL, err)
+		tokenPath, authErr := stageACMEAuthorization(ctx, client, authzURL, challengeDir, output)
+		if tokenPath != "" {
+			challengeFiles = append(challengeFiles, tokenPath)
 		}
-		if authz.Status == acme.StatusValid {
-			continue
-		}
-
-		var httpChallenge *acme.Challenge
-		for _, c := range authz.Challenges {
-			if c != nil && c.Type == "http-01" {
-				httpChallenge = c
-				break
-			}
-		}
-		if httpChallenge == nil {
-			return fmt.Errorf("authorization %s did not provide http-01 challenge", authzURL)
-		}
-
-		keyAuth, err := acmeClient.HTTP01ChallengeResponse(httpChallenge.Token)
-		if err != nil {
-			return fmt.Errorf("build challenge response for %s: %w", authzURL, err)
-		}
-
-		tokenPath := filepath.Join(opts.ChallengeDir, filepath.Base(httpChallenge.Token))
-		if _, err := writeFileAtomic(tokenPath, []byte(keyAuth), 0o644); err != nil {
-			return fmt.Errorf("write challenge token %s: %w", tokenPath, err)
-		}
-		if err := os.Chown(tokenPath, runUID, runGID); err != nil {
-			return fmt.Errorf("chown challenge token %s: %w", tokenPath, err)
-		}
-		challengeFiles = append(challengeFiles, tokenPath)
-		opsLog.Printf("staged acme challenge host=%q token_file=%q", host, tokenPath)
-
-		if _, err := acmeClient.Accept(ctx, httpChallenge); err != nil {
-			return fmt.Errorf("accept challenge for %s: %w", authzURL, err)
-		}
-		if _, err := acmeClient.WaitAuthorization(ctx, authz.URI); err != nil {
-			return fmt.Errorf("wait authorization %s: %w", authzURL, err)
+		if authErr != nil {
+			return acmePair{}, authErr
 		}
 	}
+	cert, key, err := finalizeACMEPair(ctx, client, order.URI, output.host)
+	return acmePair{cert: cert, key: key}, err
+}
 
+func stageACMEAuthorization(ctx context.Context, client *acme.Client, authzURL, dir string, output acmeOutput) (string, error) {
+	authz, err := client.GetAuthorization(ctx, authzURL)
+	if err != nil {
+		return "", fmt.Errorf("get authorization %s: %w", authzURL, err)
+	}
+	if authz.Status == acme.StatusValid {
+		return "", nil
+	}
+
+	var challenge *acme.Challenge
+	for _, c := range authz.Challenges {
+		if c != nil && c.Type == "http-01" {
+			challenge = c
+			break
+		}
+	}
+	if challenge == nil {
+		return "", fmt.Errorf("authorization %s did not provide http-01 challenge", authzURL)
+	}
+
+	if !validACMEToken(challenge.Token) {
+		return "", errors.New("acme provided an invalid http-01 token")
+	}
+	keyAuth, err := client.HTTP01ChallengeResponse(challenge.Token)
+	if err != nil {
+		return "", fmt.Errorf("build challenge response for %s: %w", authzURL, err)
+	}
+	tokenPath := filepath.Join(dir, challenge.Token)
+	if createErr := createACMEToken(tokenPath, keyAuth, output.uid, output.gid); createErr != nil {
+		return "", fmt.Errorf("write challenge token %s: %w", tokenPath, createErr)
+	}
+	if _, acceptErr := client.Accept(ctx, challenge); acceptErr != nil {
+		return tokenPath, fmt.Errorf("accept challenge for %s: %w", authzURL, acceptErr)
+	}
+	if _, waitErr := client.WaitAuthorization(ctx, authz.URI); waitErr != nil {
+		return tokenPath, fmt.Errorf("wait authorization %s: %w", authzURL, waitErr)
+	}
+	return tokenPath, nil
+}
+
+func finalizeACMEPair(ctx context.Context, client *acme.Client, orderURI, host string) ([]byte, []byte, error) {
 	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return fmt.Errorf("generate certificate private key: %w", err)
+		return nil, nil, fmt.Errorf("generate certificate private key: %w", err)
 	}
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
 		Subject:  pkix.Name{CommonName: host},
 		DNSNames: []string{host},
 	}, certKey)
 	if err != nil {
-		return fmt.Errorf("create csr: %w", err)
+		return nil, nil, fmt.Errorf("create csr: %w", err)
 	}
 
-	order, err = acmeClient.WaitOrder(ctx, order.URI)
+	order, err := client.WaitOrder(ctx, orderURI)
 	if err != nil {
-		return fmt.Errorf("wait order readiness: %w", err)
+		return nil, nil, fmt.Errorf("wait order readiness: %w", err)
 	}
 
-	derCerts, _, err := acmeClient.CreateOrderCert(ctx, order.FinalizeURL, csrDER, true)
+	derCerts, _, err := client.CreateOrderCert(ctx, order.FinalizeURL, csrDER, true)
 	if err != nil {
-		return fmt.Errorf("finalize order and fetch certificate: %w", err)
+		return nil, nil, fmt.Errorf("finalize order and fetch certificate: %w", err)
 	}
 	if len(derCerts) == 0 {
-		return fmt.Errorf("acme returned empty certificate chain")
+		return nil, nil, errors.New("acme returned empty certificate chain")
 	}
 
 	certPEM := make([]byte, 0, len(derCerts)*1200)
@@ -230,19 +267,25 @@ func RunLetsEncrypt(opts LetsEncryptOptions) error {
 
 	keyDER, err := x509.MarshalPKCS8PrivateKey(certKey)
 	if err != nil {
-		return fmt.Errorf("marshal private key: %w", err)
+		return nil, nil, fmt.Errorf("marshal private key: %w", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM, nil
+}
 
-	if _, err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
-		return fmt.Errorf("write cert chain to %s: %w", certPath, err)
+func publishACMEPair(opts LetsEncryptOptions, output acmeOutput, logs *app.LoggerSet, certPEM, keyPEM []byte) error {
+	host, certPath, keyPath := output.host, output.cert, output.key
+	opsLog, errLog := logs.Ops, logs.Error
+	files := []managedFile{
+		{path: certPath, data: certPEM, mode: 0o644, uid: -1, gid: -1},
+		{path: keyPath, data: keyPEM, mode: 0o600, uid: -1, gid: -1},
 	}
-	if _, err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
-		return fmt.Errorf("write private key to %s: %w", keyPath, err)
+	if err := installManagedFiles(files, nil, nil); err != nil {
+		return fmt.Errorf("publish issued certificate and key: %w", err)
 	}
 
-	if useDefaultLayout {
-		if err := ensureLetsEncryptDefaultSymlinks(host, now); err != nil {
+	if output.defaultLayout {
+		if err := ensureLetsEncryptDefaultSymlinks(host, output.now); err != nil {
 			return err
 		}
 	}
@@ -250,31 +293,7 @@ func RunLetsEncrypt(opts LetsEncryptOptions) error {
 
 	// Set ACLs for postfix user if not disabled
 	if !opts.NoPostfixACL {
-		keyDir := filepath.Dir(keyPath)
-		if err := setPostfixDirACL(keyDir); err != nil {
-			// Log the error but don't fail the entire operation
-			errLog.Printf("warning: failed to set postfix directory ACL on %s: %v", keyDir, err)
-		} else {
-			opsLog.Printf("set postfix execute ACL on directory=%q", keyDir)
-		}
-
-		if err := setPostfixKeyACL(keyPath); err != nil {
-			// Log the error but don't fail the entire operation
-			errLog.Printf("warning: failed to set postfix key ACL on %s: %v", keyPath, err)
-		} else {
-			opsLog.Printf("set postfix read ACL on key=%q", keyPath)
-		}
-
-		// If using default layout, also set ACL on /etc/pki/tls/private/self.key
-		if useDefaultLayout {
-			selfKeyPath := filepath.Join(filepath.Dir(keyPath), "..", "self.key")
-			if err := setPostfixKeyACL(selfKeyPath); err != nil {
-				// Log the error but don't fail the entire operation
-				errLog.Printf("warning: failed to set postfix ACL on self.key: %v", err)
-			} else {
-				opsLog.Printf("set postfix read ACL on self.key=%q", selfKeyPath)
-			}
-		}
+		grantACMEPostfixAccess(output, errLog)
 	}
 
 	// Check if postfix config references the cert/key and reload if needed
@@ -291,17 +310,140 @@ func RunLetsEncrypt(opts LetsEncryptOptions) error {
 	reload.TLSCertSource = certPath
 	reload.TLSKeySource = keyPath
 	if err := Run(reload); err != nil {
-		errLog.Printf("letsencrypt deploy failed host=%q err=%v", host, err)
 		return fmt.Errorf("deploy certificate to running webd: %w", err)
 	}
 	opsLog.Printf("deployed letsencrypt certificate host=%q", host)
 	return nil
 }
 
+func grantACMEPostfixAccess(output acmeOutput, errLog *log.Logger) {
+	keyDir := filepath.Dir(output.key)
+	if err := setPostfixDirACL(keyDir); err != nil {
+		errLog.Printf("warning: failed to set postfix directory ACL on %s: %v", keyDir, err)
+	}
+	if err := setPostfixKeyACL(output.key); err != nil {
+		errLog.Printf("warning: failed to set postfix key ACL on %s: %v", output.key, err)
+	}
+}
+
+func validateLetsEncryptOptions(opts LetsEncryptOptions) error {
+	if host := strings.TrimSpace(opts.Host); host != "" {
+		if err := validateACMEHost(strings.TrimSuffix(host, ".")); err != nil {
+			return err
+		}
+	}
+	if email := strings.TrimSpace(opts.Email); email != "" {
+		parsed, err := mail.ParseAddress(email)
+		if err != nil || parsed.Address != email {
+			return fmt.Errorf("invalid acme contact email %q", email)
+		}
+	}
+	directory, err := url.Parse(strings.TrimSpace(opts.DirectoryURL))
+	if err != nil || directory.Hostname() == "" || directory.User != nil || directory.Fragment != "" ||
+		(directory.Scheme != "https" && directory.Scheme != "http") {
+		return errors.New("acme directory url must be an absolute http or https url without credentials or fragment")
+	}
+	if pathErr := validateChallengeDir(opts.ChallengeDir); pathErr != nil {
+		return pathErr
+	}
+	return validateACMEPaths(opts)
+}
+
+func validateACMEPaths(opts LetsEncryptOptions) error {
+	certPath, keyPath, _, err := resolveLetsEncryptOutputPaths(
+		"example.test",
+		opts.CertPath,
+		opts.KeyPath,
+		time.Time{},
+	)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(certPath) == filepath.Clean(keyPath) || strings.ContainsAny(certPath+keyPath, "\x00\r\n") {
+		return errors.New("certificate and key must use distinct valid paths")
+	}
+	if strings.TrimSpace(opts.Reload.RunUser) == "" {
+		return errors.New("reload run-user must not be empty")
+	}
+	if opts.Deploy {
+		if err := validateRunTLSDirs(opts.Reload); err != nil {
+			return err
+		}
+		if opts.Reload.ConfigSource == "" || opts.Reload.ConfigDest == "" {
+			return errors.New("reload config source and destination must not be empty")
+		}
+	}
+	return nil
+}
+
+func validateACMEHost(host string) error {
+	if len(host) == 0 || len(host) > 253 {
+		return fmt.Errorf("invalid acme host %q", host)
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("invalid acme host %q", host)
+		}
+		for _, c := range label {
+			if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-", c) {
+				return fmt.Errorf("invalid acme host %q", host)
+			}
+		}
+	}
+	return nil
+}
+
+func validateChallengeDir(path string) error {
+	if !strings.HasPrefix(filepath.Clean(path), "/run/") || strings.ContainsAny(path, "\x00\r\n") {
+		return fmt.Errorf("acme challenge dir must be under /run: %s", path)
+	}
+	return nil
+}
+
+func validACMEToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	for _, c := range token {
+		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c) {
+			return false
+		}
+	}
+	return true
+}
+
+func createACMEToken(path, content string, uid, gid int) (result error) {
+	//nolint:gosec // The operator-selected /run directory and a validated HTTP-01 token form this path.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create acme challenge: %w", err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			result = errors.Join(result, fmt.Errorf("close acme challenge: %w", err))
+		}
+		if result != nil {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				result = errors.Join(result, fmt.Errorf("remove incomplete acme challenge: %w", err))
+			}
+		}
+	}()
+	if _, err := f.WriteString(content); err != nil {
+		return fmt.Errorf("write acme challenge: %w", err)
+	}
+	if err := f.Chown(uid, gid); err != nil {
+		return fmt.Errorf("chown acme challenge: %w", err)
+	}
+	if err := f.Chmod(0o644); err != nil {
+		return fmt.Errorf("chmod acme challenge: %w", err)
+	}
+	return nil
+}
+
 func ensureChallengeDir(path string, uid, gid int) error {
 	clean := filepath.Clean(path)
-	if !strings.HasPrefix(clean, "/run/") {
-		return fmt.Errorf("acme challenge dir must be under /run: %s", clean)
+	if err := validateChallengeDir(clean); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(clean, 0o755); err != nil {
 		return fmt.Errorf("create acme challenge dir %s: %w", clean, err)
@@ -468,58 +610,52 @@ func ensureSymlink(path, target string) error {
 	return nil
 }
 
-// isWebdServiceRunning checks if the webd systemd service is currently active.
-func isWebdServiceRunning() bool {
-	cmd := exec.Command("systemctl", "is-active", "webd")
-	err := cmd.Run()
-	// is-active returns exit 0 if the service is active
-	return err == nil
+func withACMEService(systemctl func(...string) (string, error), ready, issue func() error) (result error) {
+	state, err := systemctl("show", "--property=ActiveState", "--value", "webd.service")
+	if err != nil {
+		return fmt.Errorf("inspect webd service before acme: %w", err)
+	}
+	switch strings.TrimSpace(state) {
+	case "active":
+		return issue()
+	case "inactive", "failed":
+	default:
+		return fmt.Errorf("cannot start webd for acme from state %q", strings.TrimSpace(state))
+	}
+	if _, err := systemctl("start", "webd.service"); err != nil {
+		return fmt.Errorf("start webd for acme: %w", err)
+	}
+	defer func() {
+		if _, err := systemctl("stop", "webd.service"); err != nil {
+			result = errors.Join(result, fmt.Errorf("stop webd started for acme: %w", err))
+		}
+	}()
+	if err := ready(); err != nil {
+		return err
+	}
+	return issue()
 }
 
-// startWebdService starts the webd systemd service and waits for it to be ready.
-func startWebdService(opsLog *log.Logger) error {
-	if isWebdServiceRunning() {
-		opsLog.Printf("webd service already running")
-		return nil
-	}
-
-	opsLog.Printf("starting webd service via systemctl")
-	cmd := exec.Command("systemctl", "start", "webd")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("systemctl start webd failed: %w\noutput: %s", err, string(output))
-	}
-
-	// Wait for webd to be ready (listening on HTTP port 80)
-	// Try for up to 10 seconds
-	startTime := time.Now()
-	timeout := 10 * time.Second
-	for time.Since(startTime) < timeout {
-		conn, err := net.Dial("tcp", ":80")
+func waitForACMEHTTP() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	dialer := net.Dialer{Timeout: time.Second}
+	for {
+		conn, err := dialer.DialContext(ctx, "tcp", "127.0.0.1:80")
 		if err == nil {
-			_ = conn.Close()
-			opsLog.Printf("webd service ready after %.1f seconds", time.Since(startTime).Seconds())
+			if closeErr := conn.Close(); closeErr != nil {
+				return fmt.Errorf("close readiness probe: %w", closeErr)
+			}
 			return nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("webd did not start listening on http port 80: %w", ctx.Err())
+		case <-ticker.C:
+		}
 	}
-
-	return fmt.Errorf("webd service did not start listening on HTTP port 80 within %v", timeout)
-}
-
-// stopWebdService stops the webd systemd service if it's running.
-func stopWebdService(opsLog *log.Logger) error {
-	if !isWebdServiceRunning() {
-		return nil
-	}
-
-	opsLog.Printf("stopping webd service via systemctl")
-	cmd := exec.Command("systemctl", "stop", "webd")
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("systemctl stop webd failed: %w\noutput: %s", err, string(output))
-	}
-
-	opsLog.Printf("webd service stopped")
-	return nil
 }
 
 // checkAndReloadPostfix checks if postfix configuration references the given

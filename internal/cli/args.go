@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -14,6 +16,78 @@ import (
 
 // ExecuteControl runs the control-plane CLI (check, reload, setup, letsencrypt).
 func ExecuteControl() error {
+	return executeControl(newControlCommand(), os.Args[1:], os.Stdout, os.Stderr)
+}
+
+func executeControl(root *cobra.Command, args []string, out, errOut io.Writer) error {
+	stdout := &commandWriter{Writer: out}
+	stderr := &commandWriter{Writer: errOut}
+	root.SetArgs(append([]string{}, args...))
+	root.SetOut(stdout)
+	root.SetErr(stderr)
+
+	cmd, err := root.ExecuteC()
+	if err != nil {
+		if cmd == nil {
+			cmd = root
+		}
+		err = reportCommandError(root, cmd, args, stderr, err)
+	}
+	// Cobra's help and some completion generators do not propagate write errors.
+	if stdout.err != nil && !errors.Is(err, stdout.err) {
+		outputErr := fmt.Errorf("write command output: %w", stdout.err)
+		if err == nil {
+			err = printCommandOutput(stderr, "fatal: %v\n", outputErr)
+		}
+		err = errors.Join(err, outputErr)
+	}
+	if stderr.err != nil && !errors.Is(err, stderr.err) {
+		err = errors.Join(err, fmt.Errorf("write command diagnostics: %w", stderr.err))
+	}
+	return err
+}
+
+func reportCommandError(root, cmd *cobra.Command, args []string, out io.Writer, cause error) error {
+	_, _, lookupErr := root.Find(args)
+	if lookupErr != nil {
+		return errors.Join(cause, printCommandOutput(out,
+			"%s %v\nRun '%s --help' for usage.\n", cmd.ErrPrefix(), cause, cmd.CommandPath()))
+	}
+	prefix := cmd.ErrPrefix()
+	if cmd != root && cmd.SilenceErrors {
+		prefix = "fatal:"
+	}
+	result := errors.Join(cause, printCommandOutput(out, "%s %v\n", prefix, cause))
+	if cmd == root || !cmd.SilenceUsage {
+		result = errors.Join(result, printCommandOutput(out, "%s\n", cmd.UsageString()))
+	}
+	return result
+}
+
+type commandWriter struct {
+	io.Writer
+	err error
+}
+
+func (w *commandWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if w.err == nil {
+		w.err = err
+	}
+	return n, err
+}
+
+func printCommandOutput(w io.Writer, format string, args ...any) error {
+	if _, err := fmt.Fprintf(w, format, args...); err != nil {
+		return fmt.Errorf("write command output: %w", err)
+	}
+	return nil
+}
+
+func newControlCommand() *cobra.Command {
 	runOpts := DefaultRunOptions()
 	setupOpts := DefaultSetupOptions()
 	reloadOpts := DefaultOptions()
@@ -21,9 +95,14 @@ func ExecuteControl() error {
 	letsEncryptTimerOpts := defaultLetsEncryptTimerOptions()
 
 	rootCmd := &cobra.Command{
-		Use:   "webctl",
-		Short: "HTTPS proxy control-plane commands",
+		Use:           "webctl",
+		Short:         "HTTPS proxy control-plane commands",
+		SilenceErrors: true,
+		SilenceUsage:  true,
 	}
+	// Groups are runnable to validate stray args, but still only advertise subcommands.
+	rootCmd.SetUsageTemplate(strings.Replace(rootCmd.UsageTemplate(),
+		"{{if .Runnable}}", "{{if and .Runnable (not .HasSubCommands)}}", 1))
 	rootCmd.AddGroup(
 		&cobra.Group{ID: "info", Title: "Info Commands"},
 		&cobra.Group{ID: "ops", Title: "Control Commands"},
@@ -45,8 +124,8 @@ func ExecuteControl() error {
 		SilenceErrors: true,
 		GroupID:       "info",
 		Args:          cobra.NoArgs,
-		Run: func(cmd *cobra.Command, args []string) {
-			printVersionInfo(cmd.OutOrStdout())
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return printVersionInfo(cmd.OutOrStdout())
 		},
 	}
 	reloadCmd := &cobra.Command{
@@ -59,7 +138,7 @@ func ExecuteControl() error {
 			reloadOpts.ConfigSource = runOpts.ConfigPath
 			reloadOpts.TLSCertDest = runOpts.TLSCertPath
 			reloadOpts.TLSKeyDest = runOpts.TLSKeyPath
-			return Run(reloadOpts)
+			return runReload(cmd.ErrOrStderr(), reloadOpts)
 		},
 	}
 	reloadCmd.Flags().StringVar(&reloadOpts.TLSCertSource, "tls-cert-source", reloadOpts.TLSCertSource, "Source TLS certificate path copied into runtime TLS path")
@@ -80,7 +159,7 @@ func ExecuteControl() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runReloadTimerAdd(reloadTimerInterval)
+			return runReloadTimerAdd(cmd.OutOrStdout(), cmd.ErrOrStderr(), reloadTimerInterval)
 		},
 	}
 	reloadTimerAddCmd.Flags().StringVarP(&reloadTimerInterval, "interval", "i", reloadTimerInterval, "Timer interval (e.g. 10m, 1h, 12h, 1d)")
@@ -91,7 +170,7 @@ func ExecuteControl() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runReloadTimerShow()
+			return runReloadTimerShow(cmd.OutOrStdout())
 		},
 	}
 
@@ -101,7 +180,7 @@ func ExecuteControl() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runReloadTimerModify(reloadTimerInterval)
+			return runReloadTimerModify(cmd.OutOrStdout(), cmd.ErrOrStderr(), reloadTimerInterval)
 		},
 	}
 	reloadTimerModifyCmd.Flags().StringVarP(&reloadTimerInterval, "interval", "i", reloadTimerInterval, "Timer interval (e.g. 10m, 1h, 12h, 1d)")
@@ -112,7 +191,7 @@ func ExecuteControl() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runReloadTimerDelete()
+			return runReloadTimerDelete(cmd.OutOrStdout())
 		},
 	}
 	reloadTimerCmd.AddCommand(reloadTimerAddCmd, reloadTimerShowCmd, reloadTimerModifyCmd, reloadTimerDeleteCmd)
@@ -124,7 +203,7 @@ func ExecuteControl() error {
 		SilenceErrors: true,
 		GroupID:       "ops",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runCheck(runOpts)
+			return runCheck(runOpts, cmd.OutOrStdout())
 		},
 	}
 
@@ -137,7 +216,7 @@ func ExecuteControl() error {
 		SilenceErrors: true,
 		GroupID:       "ops",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSetup(setupOpts)
+			return runSetup(cmd.ErrOrStderr(), setupOpts)
 		},
 	}
 	setupCmd.Flags().StringVar(&setupOpts.TLSKeyPath, "tls-key", setupOpts.TLSKeyPath, "TLS private key path for permission setup")
@@ -166,7 +245,7 @@ func ExecuteControl() error {
 			runOptsCopy.Reload.ConfigSource = runOpts.ConfigPath
 			runOptsCopy.Reload.TLSCertDest = runOpts.TLSCertPath
 			runOptsCopy.Reload.TLSKeyDest = runOpts.TLSKeyPath
-			return RunLetsEncrypt(runOptsCopy)
+			return runLetsEncrypt(cmd.ErrOrStderr(), runOptsCopy)
 		},
 	}
 	letsEncryptCmd.Flags().StringVar(&letsEncryptOpts.Host, "host", letsEncryptOpts.Host, "DNS host name to request (defaults to local FQDN)")
@@ -200,7 +279,7 @@ func ExecuteControl() error {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			bindLetsEncryptRunOpts(&letsEncryptTimerOpts.LetsEncrypt)
-			return runLetsEncryptTimerAdd(letsEncryptTimerOpts)
+			return runLetsEncryptTimerAdd(cmd.OutOrStdout(), letsEncryptTimerOpts)
 		},
 	}
 	letsEncryptTimerListCmd := &cobra.Command{
@@ -209,7 +288,7 @@ func ExecuteControl() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runLetsEncryptTimerList()
+			return runLetsEncryptTimerList(cmd.OutOrStdout())
 		},
 	}
 
@@ -220,7 +299,7 @@ func ExecuteControl() error {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			bindLetsEncryptRunOpts(&letsEncryptTimerOpts.LetsEncrypt)
-			return runLetsEncryptTimerModify(letsEncryptTimerOpts)
+			return runLetsEncryptTimerModify(cmd.OutOrStdout(), letsEncryptTimerOpts)
 		},
 	}
 
@@ -230,7 +309,7 @@ func ExecuteControl() error {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runLetsEncryptTimerDelete()
+			return runLetsEncryptTimerDelete(cmd.OutOrStdout())
 		},
 	}
 
@@ -241,7 +320,7 @@ func ExecuteControl() error {
 		SilenceErrors: true,
 		Hidden:        true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runLetsEncryptTimerRun(letsEncryptTimerOpts.ConfigFile)
+			return runLetsEncryptTimerRun(cmd.OutOrStdout(), cmd.ErrOrStderr(), letsEncryptTimerOpts.ConfigFile)
 		},
 	}
 
@@ -271,23 +350,44 @@ func ExecuteControl() error {
 	)
 
 	rootCmd.AddCommand(versionCmd, reloadCmd, reloadTimerCmd, checkCmd, configCmd, setupCmd, letsEncryptCmd, letsEncryptTimerCmd)
-	return rootCmd.Execute()
+	for _, cmd := range rootCmd.Commands() {
+		setControlArgs(cmd)
+	}
+	return rootCmd
 }
 
-func printVersionInfo(w io.Writer) {
-	fmt.Fprintf(w, "webctl %s\n", app.VersionString())
+func setControlArgs(cmd *cobra.Command) {
+	if cmd.Args == nil {
+		cmd.Args = cobra.NoArgs
+	}
+	if !cmd.Runnable() && cmd.HasSubCommands() {
+		cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+			return cmd.Help()
+		}
+	}
+	for _, child := range cmd.Commands() {
+		setControlArgs(child)
+	}
+}
 
+func printVersionInfo(w io.Writer) error {
+	if err := printCommandOutput(w, "webctl %s\n", app.VersionString()); err != nil {
+		return err
+	}
 	bi, ok := debug.ReadBuildInfo()
 	if !ok || bi == nil {
-		fmt.Fprintln(w, "go unknown")
-		fmt.Fprintln(w, "dependencies unknown")
-		return
+		return printCommandOutput(w, "go unknown\ndependencies unknown\n")
 	}
 
-	fmt.Fprintf(w, "go %s\n", strings.TrimSpace(bi.GoVersion))
+	if err := printCommandOutput(w, "go %s\ndependencies:\n", strings.TrimSpace(bi.GoVersion)); err != nil {
+		return err
+	}
+	return printVersionDependencies(w, bi.Deps)
+}
 
-	deps := make([]*debug.Module, 0, len(bi.Deps))
-	for _, dep := range bi.Deps {
+func printVersionDependencies(w io.Writer, modules []*debug.Module) error {
+	deps := make([]*debug.Module, 0, len(modules))
+	for _, dep := range modules {
 		if dep != nil {
 			deps = append(deps, dep)
 		}
@@ -296,22 +396,27 @@ func printVersionInfo(w io.Writer) {
 		return deps[i].Path < deps[j].Path
 	})
 
-	fmt.Fprintln(w, "dependencies:")
 	for _, dep := range deps {
-		version := dep.Version
-		if version == "" {
-			version = "unknown"
+		if err := printVersionDependency(w, dep); err != nil {
+			return err
 		}
-		if dep.Replace != nil {
-			replVersion := dep.Replace.Version
-			if replVersion == "" {
-				replVersion = "(local)"
-			}
-			fmt.Fprintf(w, "  %s %s => %s %s\n", dep.Path, version, dep.Replace.Path, replVersion)
-			continue
-		}
-		fmt.Fprintf(w, "  %s %s\n", dep.Path, version)
 	}
+	return nil
+}
+
+func printVersionDependency(w io.Writer, dep *debug.Module) error {
+	version := dep.Version
+	if version == "" {
+		version = "unknown"
+	}
+	if dep.Replace == nil {
+		return printCommandOutput(w, "  %s %s\n", dep.Path, version)
+	}
+	replVersion := dep.Replace.Version
+	if replVersion == "" {
+		replVersion = "(local)"
+	}
+	return printCommandOutput(w, "  %s %s => %s %s\n", dep.Path, version, dep.Replace.Path, replVersion)
 }
 
 func newHelpCommand(rootCmd *cobra.Command) *cobra.Command {
@@ -325,9 +430,12 @@ func newHelpCommand(rootCmd *cobra.Command) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			helpTarget := rootCmd
 			if len(args) > 0 {
-				found, _, err := rootCmd.Find(args)
+				found, remaining, err := rootCmd.Find(args)
 				if err != nil {
 					return err
+				}
+				if err := cobra.NoArgs(found, remaining); err != nil {
+					return fmt.Errorf("help: %w", err)
 				}
 				helpTarget = found
 			}

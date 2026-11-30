@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -33,7 +34,7 @@ type checkResult struct {
 	failLines []string
 }
 
-func runCheck(opts server.RunOptions) error {
+func runCheck(opts server.RunOptions, out io.Writer) error {
 	cfg, err := Load(opts.ConfigPath)
 	if err != nil {
 		return err
@@ -43,40 +44,54 @@ func runCheck(opts server.RunOptions) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(ColorizeYAML(pretty, os.Getenv("NO_COLOR") == ""))
+	if err := printCommandOutput(out, "%s\n", ColorizeYAML(pretty, os.Getenv("NO_COLOR") == "")); err != nil {
+		return err
+	}
 
 	checkErrs := make([]string, 0)
-
-	fmt.Println("-- port availability --")
-	for _, result := range []checkResult{
-		checkBindPort("http", opts.HTTPAddr),
-		checkBindPort("https", opts.HTTPSAddr),
-	} {
+	printResults := func(result checkResult) error {
 		for _, line := range result.okLines {
-			fmt.Println(line)
+			if err := printCommandOutput(out, "%s\n", line); err != nil {
+				return err
+			}
 		}
 		checkErrs = append(checkErrs, result.failLines...)
+		return nil
 	}
 
-	fmt.Println("-- handler reachability --")
-	handlerResults := checkHandlers(cfg)
-	for _, line := range handlerResults.okLines {
-		fmt.Println(line)
+	if err := printCommandOutput(out, "-- port availability --\n"); err != nil {
+		return err
 	}
-	checkErrs = append(checkErrs, handlerResults.failLines...)
+	if err := printResults(checkListenPorts(opts)); err != nil {
+		return err
+	}
 
-	fmt.Println("-- tls validation --")
-	tlsResults := checkTLSMaterials(opts.TLSCertPath, opts.TLSKeyPath)
-	for _, line := range tlsResults.okLines {
-		fmt.Println(line)
+	if err := printCommandOutput(out, "-- handler reachability --\n"); err != nil {
+		return err
 	}
-	checkErrs = append(checkErrs, tlsResults.failLines...)
+	if err := printResults(checkHandlers(cfg)); err != nil {
+		return err
+	}
+
+	if err := printCommandOutput(out, "-- tls validation --\n"); err != nil {
+		return err
+	}
+	if err := printResults(checkTLSMaterials(opts.TLSCertPath, opts.TLSKeyPath)); err != nil {
+		return err
+	}
 
 	if len(checkErrs) > 0 {
 		return fmt.Errorf("check failed:\n- %s", strings.Join(checkErrs, "\n- "))
 	}
-	fmt.Println("check OK")
-	return nil
+	return printCommandOutput(out, "check OK\n")
+}
+
+func checkListenPorts(opts server.RunOptions) checkResult {
+	httpResult := checkBindPort("http", opts.HTTPAddr)
+	httpsResult := checkBindPort("https", opts.HTTPSAddr)
+	httpResult.okLines = append(httpResult.okLines, httpsResult.okLines...)
+	httpResult.failLines = append(httpResult.failLines, httpsResult.failLines...)
+	return httpResult
 }
 
 func checkBindPort(label, addr string) checkResult {
