@@ -28,18 +28,24 @@ func main() {
 }
 
 func run() int {
-	logs, err := app.New("webd", true)
+	return runWithLoggers(app.New, runDaemon, log.Default())
+}
+
+func runWithLoggers(open func(string, bool) (*app.LoggerSet, error), serve func(*app.LoggerSet) error, fallback *log.Logger) int {
+	logs, err := open("webd", true)
 	if err != nil {
-		log.Printf("fatal: open webd loggers: %v", err)
+		fallback.Printf("fatal: open webd loggers: %v", err)
 		return 1
 	}
 	defer func() {
 		if err := logs.Close(); err != nil {
-			log.Printf("close webd loggers: %v", err)
+			fallback.Printf("close webd loggers: %v", err)
 		}
 	}()
-	if err := runDaemon(logs); err != nil {
-		logs.Error.Printf("fatal: %v", err)
+	if err := serve(logs); err != nil {
+		if logErr := logs.Error.Output(1, fmt.Sprintf("fatal: %v", err)); logErr != nil {
+			fallback.Printf("fatal: %v (write to syslog: %v)", err, logErr)
+		}
 		return 1
 	}
 	return 0
