@@ -400,6 +400,35 @@ Linux Go 1.25.4 build, vet, and shuffled tests without cgo and with cgo,
 libacl, and the race detector. Pinned Darwin lint reported no changed-line
 findings and 195 full-tree findings.
 
+## Daemon integration-test follow-up
+
+`TestDaemonConfigAndReload` starts the production server entry point in a
+child test process. Temporary runtime JSON and a locally trusted TLS
+certificate exercise the real HTTPS listener, route selection, and
+upstream transport. It checks exact redirect precedence, segment boundaries,
+path and query forwarding, and replacement of a spoofed forwarding header
+with the direct peer. It sends `SIGHUP` after atomic config replacement and
+checks that invalid routes leave both previous targets live and that valid
+routes replace them. `SIGTERM` must result in a clean exit.
+
+The fixture uses ephemeral loopback ports and sends signals only to its
+child. It does not exercise the installed CLI's UID checks, privileged
+ports, syslog, or systemd. The separate `integration` tag keeps these
+process tests out of ordinary unit runs. Both Linux quality jobs run the
+smoke test, and the pinned lint job includes tagged Go files.
+
+```bash
+go test -race -tags=integration -run '^TestDaemonConfigAndReload$' -count=1 ./internal/server
+CGO_ENABLED=0 GOFLAGS=-tags=integration bash scripts/lint.sh 3bd32d6 /tmp/webd-integration-lint
+```
+
+Verification: eight shuffled race runs of the tagged server suite on
+macOS; untagged and tagged runs on Linux Go 1.25.4, both without cgo and
+with cgo, libacl, and the race detector. Tagged lint reported zero changed-line
+findings. As a negative control, an overlay using the pre-fix route builder
+from `4bf1eb0` made the startup forwarding assertion fail with the original
+502. No production code changed.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

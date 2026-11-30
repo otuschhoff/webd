@@ -24,6 +24,7 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test -count=1 -shuffle=on ./...
+      - run: go test -tags=integration -run '^TestDaemonConfigAndReload$' -count=1 ./internal/server
 
   linux-cgo:
     name: Linux with cgo and libacl
@@ -40,6 +41,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libacl1-dev
       - run: go build ./...
       - run: go test -race -count=1 -shuffle=on ./...
+      - run: go test -race -tags=integration -run '^TestDaemonConfigAndReload$' -count=1 ./internal/server
 
   lint:
     name: Lint (${{ matrix.os }})
@@ -61,6 +63,7 @@ jobs:
       - name: Record full lint results and check changed lines
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GOFLAGS: -tags=integration
         run: |
           if [[ "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
             BASE_SHA=8bc96571939ef3bb28b120dc230d58b68d1d6fac
