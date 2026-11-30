@@ -223,8 +223,7 @@ func compileProxyRewrites(prefix string, r *Route) (proxyRewrites, error) {
 
 func (b routeProxyBuilder) newReverseProxy(handler Handler, rewrites proxyRewrites, websocket bool) (*httputil.ReverseProxy, error) {
 	target := handlerURL(handler)
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.BufferPool = reverseProxyBufferPool
+	proxy := &httputil.ReverseProxy{BufferPool: reverseProxyBufferPool}
 	configureRouteProxyRewrite(proxy, target, rewrites.prefix, rewrites.host)
 	configureLocationHeaderRewrite(
 		proxy,

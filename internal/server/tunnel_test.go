@@ -33,7 +33,22 @@ func TestWebSocketRemainsOpenPastHTTPDeadlinesAndClosesOnShutdown(t *testing.T) 
 	}))
 	t.Cleanup(backend.Close)
 	const setupTimeout = 100 * time.Millisecond
-	proxy := testLocalProxy(t, backend.URL)
+	addr, ok := backend.Listener.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatal("backend is not listening on TCP")
+	}
+	handler := &Handler{
+		Protocol: "http", Hostname: addr.IP.String(), Port: addr.Port, Path: "/",
+		IPv4Addresses: []string{addr.IP.String()},
+	}
+	routes, err := buildRouteProxies(&Config{Routes: []Route{{
+		Path: "/", Handler: handler, WebsocketHandler: handler,
+	}}}, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeRouteProxies(routes) })
+	proxy := routes[0].websocketProxy
 	transport, ok := proxy.Transport.(*http.Transport)
 	if !ok {
 		t.Fatal("proxy is not using an HTTP transport")

@@ -7,6 +7,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -157,15 +158,28 @@ func TestProxySendsPeerForwardingHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := &httputil.ReverseProxy{Transport: upstream.Client().Transport}
-	configureRouteProxyRewrite(proxy, target, "/app", "backend.example")
+	port, err := strconv.Atoi(target.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := buildRouteProxies(&Config{Routes: []Route{{
+		Path: "/app", RewriteHost: "backend.example",
+		Handler: &Handler{
+			Protocol: target.Scheme, Hostname: target.Hostname(), Port: port, Path: target.Path,
+			RawQuery: target.RawQuery, IPv4Addresses: []string{target.Hostname()},
+		},
+	}}}, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeRouteProxies(routes) })
 	req := httptest.NewRequest(http.MethodGet, "https://frontend.example:8443/app/item%20name?request=2&invalid=%zz", nil)
 	req.RemoteAddr = "[2001:db8::1]:1234"
 	req.Header.Set("X-Forwarded-For", "192.0.2.44")
 	req.Header.Set("X-Forwarded-Server", "previous.example")
 	req.Header.Set("Forwarded", "for=192.0.2.44")
 	rec := httptest.NewRecorder()
-	proxy.ServeHTTP(rec, req)
+	routes[0].proxy.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("proxy returned %d, want 204", rec.Code)
 	}
