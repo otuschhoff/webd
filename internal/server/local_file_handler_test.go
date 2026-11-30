@@ -79,6 +79,44 @@ func TestResolveTargetPath_RegularFile(t *testing.T) {
 	}
 }
 
+func TestLocalFileHandlerDirectories(t *testing.T) {
+	t.Parallel()
+
+	base, _ := setupTestFileTree(t)
+	indexPath := filepath.Join(base, "subdir", "index.html")
+	if err := os.WriteFile(indexPath, []byte("index fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := newLocalFileHandler("/files", base, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		path     string
+		location string
+		contains string
+		status   int
+	}{
+		{name: "canonical redirect", path: "/files/subdir", location: "/files/subdir/", status: http.StatusMovedPermanently},
+		{name: "directory index", path: "/files/subdir/", contains: "index fixture", status: http.StatusOK},
+		{name: "directory listing", path: "/files/", contains: `href="/files/subdir/"`, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.status || rec.Header().Get("Location") != tc.location {
+				t.Errorf("status %d and Location %q, want %d and %q",
+					rec.Code, rec.Header().Get("Location"), tc.status, tc.location)
+			}
+			if tc.contains != "" && !strings.Contains(rec.Body.String(), tc.contains) {
+				t.Errorf("body %q does not contain %q", rec.Body.String(), tc.contains)
+			}
+		})
+	}
+}
+
 func TestResolveTargetPath_SymlinkInsideBase(t *testing.T) {
 	baseDir, _ := setupTestFileTree(t)
 	h := &localFileHandler{basePath: baseDir}

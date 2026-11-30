@@ -1,0 +1,11 @@
+routes:
+  - path: /
+    redirect: https://www.example.test/
+    handler: http://127.0.0.1:8080/home
+  - path: /legacy/
+    redirect: https://www.example.test/new/
+    handler: http://127.0.0.1:8081/legacy
+    websocket: false
+    allowed_ipv4: [192.0.2.0/24]
+  - path: /legacy
+    handler: http://127.0.0.1:8082/alternate

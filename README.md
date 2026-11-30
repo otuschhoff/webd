@@ -697,6 +697,25 @@ xc build-all
 go test ./...
 ```
 
+### Quality checks
+
+The [Go quality workflow](.github/workflows/quality.yml) runs tests on Linux
+with and without CGO. The CGO job installs libacl headers and runs the race
+detector. Neither job changes host accounts or installs systemd services.
+
+Run the same lint gate locally with Go 1.27.4, Git, Bash, and `jq`:
+
+```sh
+CGO_ENABLED=0 bash scripts/lint.sh HEAD /tmp/webd-lint
+```
+
+Replace `HEAD` with your branch's merge base to include committed changes.
+Stage or mark new Go files with `git add -N` so the comparison sees them.
+The script builds the pinned NilAway-enabled linter, records all findings in
+`full.json` and counts by rule in `summary.txt`, then fails on diagnostics
+reported on changed lines. Review the full report for diagnostics outside the
+diff. CI publishes both files for Linux and macOS.
+
 ### check
 
 ```sh

@@ -90,6 +90,41 @@ The allocation values below were stable across all six samples. They describe th
 
 Use the same toolchain, hardware, fixtures and Go settings before/after. Re-run selected benchmarks serially with `-count=10`, save outputs, and compare with `benchstat`. Use `go test` memory profiles and `go tool pprof -alloc_space` / `-alloc_objects` to attribute churn; use `-inuse_space` for retention. Use targeted `-gcflags='webd/internal/server=-m=2'` only to explain measured allocations. Keep the zero-allocation helpers at zero. Do not add pooling, change GC settings or swap data structures just to satisfy a lint result.
 
+## Phase 0 verification
+
+The [quality workflow](.github/workflows/quality.yml) runs Linux tests with
+and without cgo, and the [pinned lint script](scripts/lint.sh) publishes full
+diagnostics and counts by rule for Linux and macOS. Its merge-base gate
+checks changed lines; review the full report for diagnostics outside the diff.
+
+With Go 1.27.4 and cgo disabled, both Darwin/arm64 (native) and Linux/amd64
+(cross-analysis) returned the same full baseline of **401** diagnostics and
+**zero on Phase 0 changed lines**. Both formatters and NilAway now use the
+actual module path. The historical 412 count above predates that adjustment.
+
+| Analyzer | Darwin/arm64 and Linux/amd64, each |
+|---|---:|
+| `errcheck`, `errorlint`, `wrapcheck` | 17, 6, 42 |
+| `forbidigo`, `revive`, `gci`, `gofumpt` | 85, 56, 2, 3 |
+| `gochecknoglobals`, `gocognit`, `gocritic`, `nestif`, `nonamedreturns`, `ireturn` | 11, 30, 4, 21, 4, 1 |
+| `gosec`, `govet`, `forcetypeassert`, `nilaway` | 72, 35, 5, 1 |
+| `staticcheck`, `unconvert`, `unparam`, `unused` | 1, 1, 3, 1 |
+
+Characterization covers localhost HTTP and HTTPS routing, configured upstream
+dialing, certificate retention after a failed reload, response body ownership,
+file index/listing behavior, normal IPv4 coalescing, CLI argument and output
+contracts, source-to-runtime conversion, timer rendering and persistence,
+managed files, and fake `systemctl daemon-reload` outcomes. Tests use local
+fixtures and do not install services or modify accounts.
+
+Tests for the **new** behavior in the next phases should land with their fixes:
+daemon shutdown and missing-cert bootstrap, header deadlines, streaming and
+upgrade behavior, bounded rewrites, maximum IPv4 endpoints, timer activation,
+account rollback, native ACL masks, and ACME service cleanup. Some require
+injectable listeners, system paths, an issuer, or disposable Linux fixtures.
+Linux Actions jobs were configured and validated with `actionlint`; they
+were not run from this macOS checkout.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

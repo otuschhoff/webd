@@ -6,7 +6,47 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestResolveLetsEncryptOutputPaths(t *testing.T) {
+	t.Parallel()
+
+	date := time.Date(2026, 2, 3, 0, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name, host, cert, key string
+		wantCert, wantKey     string
+		useDefaults           bool
+		wantErr               string
+	}{
+		{
+			name: "default dated paths", host: " mail.example.test. ",
+			wantCert:    "/etc/pki/tls/certs/mail.example.test/2026-02-03/mail.example.test.crt",
+			wantKey:     "/etc/pki/tls/private/mail.example.test/2026-02-03/mail.example.test.key",
+			useDefaults: true,
+		},
+		{name: "custom pair", cert: " custom.crt ", key: " custom.key ", wantCert: "custom.crt", wantKey: "custom.key"},
+		{name: "missing key", cert: "custom.crt", wantErr: "--key-path must be provided"},
+		{name: "missing cert", key: "custom.key", wantErr: "--cert-path must be provided"},
+		{name: "empty default host", wantErr: "host is empty"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cert, key, defaults, err := resolveLetsEncryptOutputPaths(tt.host, tt.cert, tt.key, date)
+			if tt.wantErr != "" {
+				assertCLIError(t, err, tt.wantErr)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cert != tt.wantCert || key != tt.wantKey || defaults != tt.useDefaults {
+				t.Errorf("cert/key/defaults = %q, %q, %t; want %q, %q, %t",
+					cert, key, defaults, tt.wantCert, tt.wantKey, tt.useDefaults)
+			}
+		})
+	}
+}
 
 // --- ensureSymlink tests ---
 

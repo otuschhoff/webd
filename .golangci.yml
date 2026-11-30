@@ -10,11 +10,13 @@ formatters:
     - gofumpt # Stricter formatting than gofmt
     - gci     # Deterministic import grouping (stdlib, 3rd-party, local)
   settings:
+    gofumpt:
+      module-path: webd
     gci:
       sections:
         - standard
         - default
-        - prefix(github.com/otuschhoff/webd)
+        - prefix(webd/)
 
 linters:
   default: none # Explicit allowlist prevents surprise breakage on upgrades
@@ -108,10 +110,10 @@ linters:
     custom:
       nilaway:
         type: module
-        description: Interprocedural nil-panic analysis for gokrb5/v8
+        description: Interprocedural nil-panic analysis for webd
         original-url: https://github.com/uber-go/nilaway
         settings:
-          include-pkgs: github.com/otuschhoff/webd
+          include-pkgs: webd/
           pretty-print: "false"
           group-error-messages: "false"
           exclude-test-files: "false"
