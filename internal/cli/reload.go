@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -73,7 +74,6 @@ func runReload(logOut io.Writer, opts Options) error {
 		_ = logs.Close()
 	}()
 	opsLog := logs.Ops
-	errLog := logs.Error
 
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("reload helper must run as root because it stages TLS artifacts under /run and updates ownership")
@@ -81,22 +81,19 @@ func runReload(logOut io.Writer, opts Options) error {
 
 	runUID, runGID, err := lookupRunUser(opts.RunUser)
 	if err != nil {
-		errLog.Printf("reload run-user lookup failed user=%q err=%v", opts.RunUser, err)
-		return err
+		return fmt.Errorf("resolve reload user %q: %w", opts.RunUser, err)
 	}
 
 	if err := validateRunTLSDirs(opts); err != nil {
-		errLog.Printf("reload runtime-dir validation failed err=%v", err)
-		return err
+		return fmt.Errorf("validate reload runtime directory: %w", err)
 	}
 	if err := ensureRuntimeTLSDir(opts, runUID, runGID); err != nil {
-		errLog.Printf("reload runtime-dir ensure failed err=%v", err)
-		return err
+		return fmt.Errorf("prepare reload runtime directory: %w", err)
 	}
 
-	pids, err := findReloadTargets(opts, logs)
+	pids, err := findReloadTargets(opts)
 	if err != nil {
-		return err
+		return fmt.Errorf("select processes for reload: %w", err)
 	}
 
 	var artifactsChanged bool
@@ -106,8 +103,7 @@ func runReload(logOut io.Writer, opts Options) error {
 		artifactsChanged, err = stageTLSArtifacts(opts, runUID, runGID)
 	}
 	if err != nil {
-		errLog.Printf("reload staging failed err=%v", err)
-		return err
+		return fmt.Errorf("stage reload artifacts: %w", err)
 	}
 	if opts.OnlyLocalTLS {
 		opsLog.Printf("staged runtime tls artifacts cert=%s key=%s owner=%s mode=only-local-tls", opts.TLSCertDest, opts.TLSKeyDest, opts.RunUser)
@@ -128,33 +124,32 @@ func runReload(logOut io.Writer, opts Options) error {
 		return nil
 	}
 
-	return signalReloadTargets(pids, logs)
+	return signalReloadTargets(pids, logs, syscall.Kill)
 }
 
-func findReloadTargets(opts Options, logs *app.LoggerSet) ([]int, error) {
+func findReloadTargets(opts Options) ([]int, error) {
 	if opts.PrepareOnly {
 		return nil, nil
 	}
 	pids, err := findHTTPSDPIDs()
 	if err != nil {
-		logs.Error.Printf("reload process discovery failed err=%v", err)
-		return nil, err
+		return nil, fmt.Errorf("discover reload targets: %w", err)
 	}
 	if len(pids) == 0 {
 		return nil, fmt.Errorf("no running webd process found")
 	}
 	if err := ensurePortsBoundByHTTPSD(opts.HTTPAddr, opts.HTTPSAddr, pids); err != nil {
-		logs.Error.Printf("reload active-port validation failed err=%v", err)
-		return nil, err
+		return nil, fmt.Errorf("validate reload target ports: %w", err)
 	}
 	return pids, nil
 }
 
-func signalReloadTargets(pids []int, logs *app.LoggerSet) error {
+func signalReloadTargets(pids []int, logs *app.LoggerSet, signal func(int, syscall.Signal) error) error {
 	sent := 0
+	var failures error
 	for _, pid := range pids {
-		if killErr := syscall.Kill(pid, syscall.SIGHUP); killErr != nil {
-			logs.Error.Printf("reload signal failed pid=%d err=%v", pid, killErr)
+		if err := signal(pid, syscall.SIGHUP); err != nil {
+			failures = errors.Join(failures, fmt.Errorf("send SIGHUP to pid=%d: %w", pid, err))
 			continue
 		}
 		sent++
@@ -162,7 +157,13 @@ func signalReloadTargets(pids []int, logs *app.LoggerSet) error {
 	}
 
 	if sent == 0 {
-		return fmt.Errorf("could not signal any running webd process")
+		if failures != nil {
+			return fmt.Errorf("could not signal any running webd process: %w", failures)
+		}
+		return errors.New("could not signal any running webd process")
+	}
+	if failures != nil {
+		logs.Error.Printf("reload completed with signal failures: %v", failures)
 	}
 	return nil
 }
