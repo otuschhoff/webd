@@ -287,20 +287,17 @@ func configureUpstreamTLS(transport *http.Transport, handler Handler) error {
 	}
 	cfg.InsecureSkipVerify = true
 	hostname := handler.Hostname
-	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error { // #nosec G123 -- No client session cache is configured, so upstream TLS sessions cannot resume.
-		return verifyPinnedPeer(rawCerts, hostname, pinnedCerts)
+	cfg.VerifyConnection = func(state tls.ConnectionState) error {
+		return verifyPinnedPeer(state.PeerCertificates, hostname, pinnedCerts)
 	}
 	return nil
 }
 
-func verifyPinnedPeer(rawCerts [][]byte, hostname string, pinnedCerts []*x509.Certificate) error {
-	if len(rawCerts) == 0 {
+func verifyPinnedPeer(certs []*x509.Certificate, hostname string, pinnedCerts []*x509.Certificate) error {
+	if len(certs) == 0 {
 		return fmt.Errorf("no peer certificates presented")
 	}
-	leafCert, err := x509.ParseCertificate(rawCerts[0])
-	if err != nil {
-		return fmt.Errorf("parse peer leaf certificate: %w", err)
-	}
+	leafCert := certs[0]
 	now := time.Now()
 	if now.Before(leafCert.NotBefore) || now.After(leafCert.NotAfter) {
 		return fmt.Errorf("peer certificate is not valid at current time")
@@ -379,31 +376,38 @@ func loadPinnedCerts(certPath string) ([]*x509.Certificate, error) {
 	return certs, nil
 }
 
+func stripForwardingHeaders(header http.Header) {
+	const forwardedPrefixKey = "X-Forwarded-"
+	for key := range header {
+		isForwarded := len(key) >= len(forwardedPrefixKey) &&
+			strings.EqualFold(key[:len(forwardedPrefixKey)], forwardedPrefixKey)
+		if isForwarded || strings.EqualFold(key, "Forwarded") || strings.EqualFold(key, "X-Real-IP") {
+			delete(header, key)
+		}
+	}
+}
+
 func handleProxyForwardedHeaders(req *http.Request, forwardedPrefix string) {
+	stripForwardingHeaders(req.Header)
+	stripForwardingHeaders(req.Trailer)
 	clientAddr := handleRequestRemoteIP(req)
 	proto := handleRequestScheme(req)
 	port := handleRequestPort(req, proto)
 	host := req.Host
 
 	// Each header owns its element and cannot append into its neighbor.
-	values := [6]string{clientAddr, host, proto, port, forwardedPrefix}
+	values := [7]string{clientAddr, host, proto, port, forwardedPrefix, "", clientAddr}
 	req.Header["X-Real-Ip"] = values[0:1:1]
 	req.Header["X-Forwarded-Host"] = values[1:2:2]
 	req.Header["X-Forwarded-Proto"] = values[2:3:3]
 	req.Header["X-Forwarded-Port"] = values[3:4:4]
 	if forwardedPrefix != "" {
 		req.Header["X-Forwarded-Prefix"] = values[4:5:5]
-	} else {
-		delete(req.Header, "X-Forwarded-Prefix")
 	}
+	req.Header["X-Forwarded-For"] = values[6:7:7]
 
-	existing := strings.TrimSpace(req.Header.Get("Forwarded"))
 	var b strings.Builder
-	b.Grow(len(existing) + len(clientAddr) + len(host) + len(proto) + 48)
-	if existing != "" {
-		b.WriteString(existing)
-		b.WriteString(", ")
-	}
+	b.Grow(len(clientAddr) + len(host) + len(proto) + 48)
 	b.WriteString("for=")
 	appendForwardedForValue(&b, clientAddr)
 	b.WriteString(";host=")
@@ -460,11 +464,4 @@ func handleRequestPort(req *http.Request, proto string) string {
 	default:
 		return "80"
 	}
-}
-
-func handleFormatForwardedFor(ip string) string {
-	if strings.Contains(ip, ":") {
-		return "\"[" + ip + "]\""
-	}
-	return "\"" + ip + "\""
 }

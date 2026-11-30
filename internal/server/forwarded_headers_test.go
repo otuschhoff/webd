@@ -3,8 +3,10 @@ package server
 import (
 	"crypto/tls"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"testing"
 )
 
@@ -53,18 +55,22 @@ func TestHandleProxyForwardedHeaders_OmitsPrefixForRootRoute(t *testing.T) {
 	}
 }
 
-func TestHandleProxyForwardedHeaders_AppendsForwardedHeader(t *testing.T) {
+func TestHandleProxyForwardedHeaders_ReplacesForwardedHeader(t *testing.T) {
 	req := &http.Request{
 		Header:     make(http.Header),
 		Host:       "frontend.example.test",
 		RemoteAddr: "203.0.113.9:50123",
 	}
 	req.Header.Set("Forwarded", `for=198.51.100.20;proto=http`)
+	req.Trailer = http.Header{"x-forwarded-for": {"198.51.100.20"}, "Checksum": {"ok"}}
 
 	handleProxyForwardedHeaders(req, "/apps/demo")
 
-	if got := req.Header.Get("Forwarded"); got != `for=198.51.100.20;proto=http, for="203.0.113.9";host="frontend.example.test";proto=http` {
-		t.Fatalf("Forwarded = %q, want appended value", got)
+	if got := req.Header.Get("Forwarded"); got != `for="203.0.113.9";host="frontend.example.test";proto=http` {
+		t.Fatalf("Forwarded = %q, want only the peer value", got)
+	}
+	if len(req.Trailer) != 1 || req.Trailer.Get("Checksum") != "ok" {
+		t.Fatalf("unexpected forwarding trailer filter result: %v", req.Trailer)
 	}
 }
 
@@ -91,10 +97,10 @@ func TestHandleProxyForwardedHeaders_ValuesDoNotOverlap(t *testing.T) {
 	}
 }
 
-func TestConfigureRouteProxyDirector_SetsForwardedPrefix(t *testing.T) {
+func TestConfigureRouteProxyRewrite_SetsForwardedPrefix(t *testing.T) {
 	proxy := &httputil.ReverseProxy{}
 	target := &url.URL{Scheme: "http", Host: "backend.internal:8080", Path: "/base"}
-	configureRouteProxyDirector(proxy, target, "/apps/demo", "")
+	configureRouteProxyRewrite(proxy, target, "/apps/demo", "")
 
 	req := &http.Request{
 		Header:     make(http.Header),
@@ -106,7 +112,7 @@ func TestConfigureRouteProxyDirector_SetsForwardedPrefix(t *testing.T) {
 		},
 	}
 
-	proxy.Director(req)
+	proxy.Rewrite(&httputil.ProxyRequest{Out: req})
 
 	if got := req.URL.Scheme; got != "http" {
 		t.Fatalf("req.URL.Scheme = %q, want %q", got, "http")
@@ -119,5 +125,51 @@ func TestConfigureRouteProxyDirector_SetsForwardedPrefix(t *testing.T) {
 	}
 	if got := req.Header.Get("X-Forwarded-Prefix"); got != "/apps/demo" {
 		t.Fatalf("X-Forwarded-Prefix = %q, want %q", got, "/apps/demo")
+	}
+}
+
+func TestProxySendsPeerForwardingHeaders(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for key, want := range map[string]string{
+			"X-Forwarded-For":    "2001:db8::1",
+			"X-Real-IP":          "2001:db8::1",
+			"X-Forwarded-Host":   "frontend.example:8443",
+			"X-Forwarded-Proto":  "https",
+			"X-Forwarded-Port":   "8443",
+			"X-Forwarded-Prefix": "/app",
+			"Forwarded":          `for="[2001:db8::1]";host="frontend.example:8443";proto=https`,
+			"X-Forwarded-Server": "",
+		} {
+			got := r.Header.Values(key)
+			if (want == "" && len(got) != 0) || (want != "" && !slices.Equal(got, []string{want})) {
+				t.Errorf("upstream %s = %q, want %q", key, got, want)
+			}
+		}
+		if r.Host != "backend.example" || r.URL.RequestURI() != "/base/item%20name?target=1&request=2" {
+			t.Errorf("upstream Host = %q, URI = %q", r.Host, r.URL.RequestURI())
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+	target, err := url.Parse(upstream.URL + "/base?target=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{Transport: upstream.Client().Transport}
+	configureRouteProxyRewrite(proxy, target, "/app", "backend.example")
+	req := httptest.NewRequest(http.MethodGet, "https://frontend.example:8443/app/item%20name?request=2&invalid=%zz", nil)
+	req.RemoteAddr = "[2001:db8::1]:1234"
+	req.Header.Set("X-Forwarded-For", "192.0.2.44")
+	req.Header.Set("X-Forwarded-Server", "previous.example")
+	req.Header.Set("Forwarded", "for=192.0.2.44")
+	rec := httptest.NewRecorder()
+	proxy.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("proxy returned %d, want 204", rec.Code)
+	}
+	if req.Header.Get("Forwarded") != "for=192.0.2.44" {
+		t.Fatal("proxy modified inbound headers")
 	}
 }

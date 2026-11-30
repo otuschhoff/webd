@@ -64,9 +64,9 @@ func assertRouteProxy(t *testing.T, proxy *httputil.ReverseProxy, path string, w
 		t.Fatalf("unexpected transport %T for path %q, HTTP/2=%t", proxy.Transport, path, wantHTTP2)
 	}
 	req := httptest.NewRequest(http.MethodGet, "https://frontend.example/api/item?q=1", nil)
-	proxy.Director(req)
+	proxy.Rewrite(&httputil.ProxyRequest{Out: req})
 	if req.URL.Path != path || req.URL.RawQuery != "q=1" || req.Host != "rewritten.example" {
-		t.Fatalf("director produced URL=%s Host=%q", req.URL, req.Host)
+		t.Fatalf("rewrite produced URL=%s Host=%q", req.URL, req.Host)
 	}
 	resp := &http.Response{Header: http.Header{"Location": {"/old"}}, Request: req}
 	if err := proxy.ModifyResponse(resp); err != nil {

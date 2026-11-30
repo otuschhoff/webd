@@ -106,6 +106,8 @@ func TestAccessLogMiddleware_LogsWebSocketStartAndCompletion(t *testing.T) {
 	h := accessLogMiddleware(next, logger, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "http://example.test/ws", nil)
+	req.RemoteAddr = "203.0.113.9:1234"
+	req.Header.Set("X-Forwarded-For", "192.0.2.44")
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("User-Agent", "test-agent")
@@ -123,6 +125,11 @@ func TestAccessLogMiddleware_LogsWebSocketStartAndCompletion(t *testing.T) {
 	if !strings.Contains(lines[1], " c=101 ") {
 		t.Fatalf("second log line missing completion status: %q", lines[1])
 	}
+	for _, line := range lines {
+		if !strings.Contains(line, "203.0.113.9") || strings.Contains(line, "192.0.2.44") {
+			t.Fatalf("expected the direct peer in log line: %q", line)
+		}
+	}
 }
 
 func TestAccessLogMiddleware_NonWebSocketLogsCompletionOnly(t *testing.T) {
@@ -134,6 +141,8 @@ func TestAccessLogMiddleware_NonWebSocketLogsCompletionOnly(t *testing.T) {
 	h := accessLogMiddleware(next, logger, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "http://example.test/health", nil)
+	req.RemoteAddr = "[2001:db8::1]:1234"
+	req.Header.Set("X-Forwarded-For", "192.0.2.44")
 	req.Header.Set("User-Agent", "test-agent")
 	rec := httptest.NewRecorder()
 
@@ -148,5 +157,8 @@ func TestAccessLogMiddleware_NonWebSocketLogsCompletionOnly(t *testing.T) {
 	}
 	if !strings.Contains(lines[0], " c=204 ") {
 		t.Fatalf("completion log line missing status: %q", lines[0])
+	}
+	if !strings.Contains(lines[0], "2001:db8::1") || strings.Contains(lines[0], "192.0.2.44") {
+		t.Fatalf("expected the direct peer in log line: %q", lines[0])
 	}
 }

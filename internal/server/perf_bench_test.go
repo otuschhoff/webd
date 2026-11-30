@@ -94,7 +94,7 @@ func BenchmarkHandleProxyForwardedHeaders(b *testing.B) {
 	})
 }
 
-func BenchmarkConfigureRouteProxyDirector(b *testing.B) {
+func BenchmarkConfigureRouteProxyRewrite(b *testing.B) {
 	proxy := &httputil.ReverseProxy{}
 	target := &url.URL{
 		Scheme:   "http",
@@ -103,7 +103,7 @@ func BenchmarkConfigureRouteProxyDirector(b *testing.B) {
 		RawPath:  "/base",
 		RawQuery: "target=1",
 	}
-	configureRouteProxyDirector(proxy, target, "/apps/demo", "")
+	configureRouteProxyRewrite(proxy, target, "/apps/demo", "")
 
 	b.Run("no_existing_forwarded", func(b *testing.B) {
 		req := &http.Request{
@@ -125,7 +125,7 @@ func BenchmarkConfigureRouteProxyDirector(b *testing.B) {
 			req.URL.RawPath = "/apps/demo/api/v1/items"
 			req.URL.RawQuery = "request=1"
 			req.Header.Del("Forwarded")
-			proxy.Director(req)
+			proxy.Rewrite(&httputil.ProxyRequest{Out: req})
 		}
 	})
 
@@ -148,7 +148,7 @@ func BenchmarkConfigureRouteProxyDirector(b *testing.B) {
 			req.URL.RawPath = "/apps/demo/api/v1/items"
 			req.URL.RawQuery = "request=1"
 			req.Header.Set("Forwarded", `for=198.51.100.20;proto=http`)
-			proxy.Director(req)
+			proxy.Rewrite(&httputil.ProxyRequest{Out: req})
 		}
 	})
 
@@ -171,7 +171,7 @@ func BenchmarkConfigureRouteProxyDirector(b *testing.B) {
 			req.URL.RawPath = ""
 			req.URL.RawQuery = "request=1"
 			req.Header.Del("Forwarded")
-			proxy.Director(req)
+			proxy.Rewrite(&httputil.ProxyRequest{Out: req})
 		}
 	})
 }
@@ -183,7 +183,7 @@ func BenchmarkClientIP(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = clientIP(req)
+			_ = handleRequestRemoteIP(req)
 		}
 	})
 
@@ -193,7 +193,7 @@ func BenchmarkClientIP(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = clientIP(req)
+			_ = handleRequestRemoteIP(req)
 		}
 	})
 
@@ -202,7 +202,7 @@ func BenchmarkClientIP(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = clientIP(req)
+			_ = handleRequestRemoteIP(req)
 		}
 	})
 }
@@ -313,7 +313,7 @@ func BenchmarkAccessLogMiddleware(b *testing.B) {
 			}
 			logger.Print(buildAccessLogLine(
 				start,
-				clientIP(req),
+				handleRequestRemoteIP(req),
 				req.Method,
 				req.URL.RequestURI(),
 				rec.status,

@@ -588,6 +588,9 @@ Runtime behavior highlights:
 - `webd` loads only `/run/webd/config.json`, dials the staged IPv4 addresses directly, and does not perform DNS lookups for handler routing.
 - `webd` uses a staged trusted CA bundle to verify an HTTPS handler when that handler declares `trusted_ca`, or when `webctl reload` auto-pins the handler CA chain for handlers without `trusted_ca`.
 - Handler requests include standard proxy headers such as `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Port`, `X-Real-IP`, and `Forwarded`.
+- `webd` discards incoming `Forwarded`, `X-Forwarded-*`, and `X-Real-IP` values before proxying. It generates a single hop using the direct connection peer, the incoming request authority, and the connection scheme. `rewrite_host` changes the upstream `Host`, not `X-Forwarded-Host`.
+- Access logs and route IP allow-lists use the direct connection peer. If another proxy sits in front of `webd`, this is that proxy's address, not the original client's. There is no trusted-proxy override.
+- The reverse proxy drops query parameters that Go cannot parse before forwarding the request. Valid query strings and configured upstream query parameters are still forwarded.
 - For proxy handlers, `webd` performs automatic response rewriting:
   - Location headers are normalized to HTTPS + frontend request host (default behavior for all redirects).
   - Custom `rewrite_location` regex patterns are applied after normalization for multi-backend scenarios.

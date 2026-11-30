@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -106,6 +107,99 @@ func writeUpstreamCert(t *testing.T, cert *x509.Certificate) string {
 		t.Fatal(err)
 	}
 	return f.Name()
+}
+
+func TestPinnedUpstreamVerifiesResumedConnection(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	backend.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	backend.StartTLS()
+	t.Cleanup(backend.Close)
+
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			ClientSessionCache: tls.NewLRUClientSessionCache(1),
+		},
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	err := configureUpstreamTLS(tr, Handler{
+		Hostname: "127.0.0.1",
+		TrustedCA: &TrustedCA{
+			Name: "fixture", File: writeUpstreamCert(t, backend.Certificate()), PinCert: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify := tr.TLSClientConfig.VerifyConnection
+	if verify == nil || tr.TLSClientConfig.VerifyPeerCertificate != nil {
+		t.Fatal("pinning must use the callback that runs on resumed connections")
+	}
+	verified := make(chan bool, 2)
+	tr.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+		select {
+		case verified <- state.DidResume:
+		default:
+			return errors.New("unexpected extra verification callback")
+		}
+		return verify(state)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), localTestTimeout)
+	defer cancel()
+	for _, resume := range []bool{false, true} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, backend.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := resp.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-verified:
+			if got != resume {
+				t.Fatalf("verification callback got DidResume = %t, want %t", got, resume)
+			}
+		default:
+			t.Fatal("connection verification was not called")
+		}
+	}
+}
+
+func TestVerifyPinnedPeerRejectsInvalidCertificates(t *testing.T) {
+	t.Parallel()
+
+	valid := &x509.Certificate{
+		Raw: []byte("pin"), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+	}
+	expired := *valid
+	expired.NotAfter = time.Now().Add(-time.Minute)
+	different := *valid
+	different.Raw = []byte("not the pin")
+	for _, tc := range []struct {
+		name string
+		peer []*x509.Certificate
+		want string
+	}{
+		{name: "missing", want: "no peer certificates"},
+		{name: "expired", peer: []*x509.Certificate{&expired}, want: "not valid at current time"},
+		{name: "different leaf", peer: []*x509.Certificate{&different, valid}, want: "does not match pinned certificate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := verifyPinnedPeer(tc.peer, "", []*x509.Certificate{valid}); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("verifyPinnedPeer() = %v, want %q", err, tc.want)
+			}
+		})
+	}
 }
 
 func TestProxyTransportReachesConfiguredBackend(t *testing.T) {

@@ -225,7 +225,7 @@ func (b routeProxyBuilder) newReverseProxy(handler Handler, rewrites proxyRewrit
 	target := handlerURL(handler)
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.BufferPool = reverseProxyBufferPool
-	configureRouteProxyDirector(proxy, target, rewrites.prefix, rewrites.host)
+	configureRouteProxyRewrite(proxy, target, rewrites.prefix, rewrites.host)
 	configureLocationHeaderRewrite(
 		proxy,
 		rewrites.location,
@@ -489,14 +489,16 @@ func usesTLSHandler(protocol string) bool {
 	}
 }
 
-func configureRouteProxyDirector(proxy *httputil.ReverseProxy, target *url.URL, routePrefix string, rewriteHost string) {
+func configureRouteProxyRewrite(proxy *httputil.ReverseProxy, target *url.URL, routePrefix, rewriteHost string) {
 	targetQuery := target.RawQuery
 	normalizedPrefix := normalizeRoutePrefix(routePrefix)
 	if normalizedPrefix == "/" {
 		normalizedPrefix = ""
 	}
-	forwardedPrefix := normalizedPrefix
-	proxy.Director = func(req *http.Request) {
+	hostOverride := strings.TrimSpace(rewriteHost)
+	// Rewrite runs after the standard proxy removes hop-by-hop headers.
+	proxy.Rewrite = func(pr *httputil.ProxyRequest) {
+		req := pr.Out
 		trimmedPath, trimmedRawPath := trimRoutePrefix(req.URL.Path, req.URL.RawPath, normalizedPrefix)
 
 		req.URL.Scheme = target.Scheme
@@ -520,10 +522,10 @@ func configureRouteProxyDirector(proxy *httputil.ReverseProxy, target *url.URL, 
 		if _, ok := req.Header["User-Agent"]; !ok {
 			req.Header.Set("User-Agent", "")
 		}
-		if hostOverride := strings.TrimSpace(rewriteHost); hostOverride != "" {
+		handleProxyForwardedHeaders(req, normalizedPrefix)
+		if hostOverride != "" {
 			req.Host = hostOverride
 		}
-		handleProxyForwardedHeaders(req, forwardedPrefix)
 	}
 }
 
@@ -879,17 +881,6 @@ func loadTrustedCertPool(certPath string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return xff
-	}
-
-	return remoteAddrHost(r.RemoteAddr)
-}
-
 func remoteAddrHost(addr string) string {
 	if addr == "" {
 		return ""
@@ -981,7 +972,7 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 		if isWebSocketUpgrade(r) {
 			logger.Print(buildWebSocketAccessStartLogLine(
 				start,
-				clientIP(r),
+				handleRequestRemoteIP(r),
 				r.Method,
 				r.URL.RequestURI(),
 				r.UserAgent(),
@@ -1005,7 +996,7 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 
 		logger.Print(buildAccessLogLine(
 			start,
-			clientIP(r),
+			handleRequestRemoteIP(r),
 			r.Method,
 			r.URL.RequestURI(),
 			rec.status,

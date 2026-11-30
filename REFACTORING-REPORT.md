@@ -301,8 +301,35 @@ and with cgo, libacl, and the race detector.
 Pinned Darwin lint reported zero changed-line findings and 196 full-tree
 findings. Ten alternating samples against `0c300e2` on Darwin/arm64
 Go 1.27.4 kept the trie benchmark at zero allocations/op; median time was
-369.6 ns before and 358.6 ns after (`p=0.001`). S8 still requires separate
-approval; no TLS or forwarded-header trust policy was changed.
+369.6 ns before and 358.6 ns after (`p=0.001`). S7 did not change TLS or
+forwarded-header trust policy.
+
+## S8 verification: upstream TLS and proxy trust
+
+Pinned upstream TLS uses `VerifyConnection` to check the parsed leaf's
+validity, hostname, and exact pin on full and resumed handshakes. Production
+still does not enable a client session cache. A loopback TLS 1.3 test enables
+a cache only in the fixture, forces a new connection, and confirms that
+verification runs on both handshakes. The system-root and custom-root modes
+retain standard TLS verification.
+
+The approved policy is direct-peer attribution. Proxy requests replace
+inbound forwarding claims with a single hop built from the peer address,
+incoming authority, and connection scheme. Headers are generated after
+hop-by-hop cleanup. The upstream Host override is independent of the
+forwarded authority. Access-log format and route IP allow-lists are unchanged;
+access logs now take the address from the connection, including WebSocket
+start and completion events. Deployments behind a proxy will see that proxy's
+address. No config migration is required. Reverting the S8 commit restores
+the old attribution and pinning callback; review downstream reliance on
+forwarding headers before doing so.
+
+Verification passed on Darwin/arm64 Go 1.27.4 (build, vet, and three
+shuffled race runs) and Linux/arm64 Go 1.25.4 (build, vet, and shuffled
+tests without cgo and with cgo, libacl, and the race detector). The pinned
+Darwin lint gate found zero changed-line findings and 195 full-tree
+findings. `govulncheck` found no reachable vulnerabilities in the scanned
+build.
 
 ## Execution phases for an LLM
 
