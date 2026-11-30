@@ -2,16 +2,111 @@ package server
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestProxyTransportTrustPolicies(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(backend.Close)
+	u, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath := writeUpstreamCert(t, backend.Certificate())
+	for _, tc := range []struct {
+		name      string
+		trust     *TrustedCA
+		host      string
+		wantError string
+	}{
+		{name: "default trust rejects fixture", host: u.Hostname(), wantError: "unknown authority"},
+		{name: "custom roots", trust: &TrustedCA{Name: "fixture", File: certPath}, host: u.Hostname()},
+		{name: "leaf pin", trust: &TrustedCA{Name: "fixture", File: certPath, PinCert: true}, host: u.Hostname()},
+		{
+			name: "pin still verifies hostname", trust: &TrustedCA{Name: "fixture", File: certPath, PinCert: true},
+			host: "other.example", wantError: "peer certificate hostname mismatch",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport, err := handleProxyTransport(Handler{
+				Protocol: "https", Hostname: tc.host, Port: port, IPv4Addresses: []string{u.Hostname()},
+				TrustedCA: tc.trust,
+			}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr, ok := transport.(*http.Transport)
+			if !ok {
+				t.Fatalf("transport = %T, want *http.Transport", transport)
+			}
+			t.Cleanup(tr.CloseIdleConnections)
+			if tr.TLSClientConfig.ServerName != tc.host {
+				t.Fatalf("TLS server name = %q, want %q", tr.TLSClientConfig.ServerName, tc.host)
+			}
+			if tr.TLSClientConfig.ClientSessionCache != nil {
+				t.Fatal("upstream transport configured a client session cache")
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, backend.URL, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := tr.RoundTrip(req)
+			if resp != nil {
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			}
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("round trip error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("status = %d, want 204", resp.StatusCode)
+			}
+		})
+	}
+}
+
+func writeUpstreamCert(t *testing.T, cert *x509.Certificate) string {
+	t.Helper()
+	f, err := os.CreateTemp(".", ".upstream-cert-*.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(f.Name()); err != nil {
+			t.Error(err)
+		}
+	})
+	writeErr := pem.Encode(f, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return f.Name()
+}
 
 func TestProxyTransportReachesConfiguredBackend(t *testing.T) {
 	t.Parallel()

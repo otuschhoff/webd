@@ -118,122 +118,147 @@ func closeProxyTransport(proxy *httputil.ReverseProxy, seen map[*http.Transport]
 
 func buildRouteProxies(cfg *Config, errLog *log.Logger) ([]routeProxy, error) {
 	routes := make([]routeProxy, 0, len(cfg.Routes))
-	transportCache := make(map[string]http.RoundTripper)
+	builder := routeProxyBuilder{transports: make(map[string]http.RoundTripper), errLog: errLog}
 
 	for _, r := range cfg.Routes {
-		prefix := normalizeRoutePrefix(r.Path)
-		allowedIPv4Ranges := normalizeIPv4Ranges(r.AllowedIPv4Ranges)
-
-		hasRedirect := strings.TrimSpace(r.Redirect) != ""
-		if hasRedirect {
-			routes = append(routes, routeProxy{
-				prefix:            prefix,
-				redirectTarget:    strings.TrimSpace(r.Redirect),
-				allowedIPv4Ranges: allowedIPv4Ranges,
-			})
+		var err error
+		routes, err = builder.appendRoute(routes, &r)
+		if err != nil {
+			return nil, err
 		}
-
-		if r.Handler == nil {
-			if !hasRedirect {
-				return nil, fmt.Errorf("route for path %q has no handler", prefix)
-			}
-			continue
-		}
-		handlerCfg := *r.Handler
-		if strings.EqualFold(strings.TrimSpace(handlerCfg.Protocol), "file") {
-			localHandler, localErr := newLocalFileHandler(prefix, handlerCfg.Path, r.Browse)
-			if localErr != nil {
-				return nil, fmt.Errorf("configure local file handler for path %q: %w", prefix, localErr)
-			}
-			routes = append(routes, routeProxy{prefix: prefix, localHandler: localHandler, allowedIPv4Ranges: allowedIPv4Ranges})
-			continue
-		}
-
-		targetURL := handlerURL(handlerCfg)
-		handler := targetURL.String()
-
-		proxy := httputil.NewSingleHostReverseProxy(targetURL)
-		proxy.BufferPool = reverseProxyBufferPool
-		configureRouteProxyDirector(proxy, targetURL, prefix, r.RewriteHost)
-
-		var locationRewriteRe *regexp.Regexp
-		locationReplace := ""
-		if r.RewriteLocation != nil {
-			compiled, compileErr := regexp.Compile(normalizeRegexPattern(r.RewriteLocation.Match))
-			if compileErr != nil {
-				return nil, fmt.Errorf("compile rewrite_location.match for path %q: %w", prefix, compileErr)
-			}
-			locationRewriteRe = compiled
-			locationReplace = r.RewriteLocation.Replace
-		}
-		// Rewriting HTML base href can be expensive because it requires
-		// buffering and rewriting response bodies. Keep it opt-in.
-		rewriteBaseHref := false
-		if r.RewriteBaseHref != nil {
-			rewriteBaseHref = *r.RewriteBaseHref
-		}
-		configureLocationHeaderRewrite(proxy, locationRewriteRe, locationReplace, rewriteBaseHref, prefix, targetURL.Path, targetURL.Host)
-		transport, transportErr := getOrCreateRouteTransport(transportCache, handlerCfg, true)
-		if transportErr != nil {
-			return nil, fmt.Errorf("configure transport for path %q: %w", prefix, transportErr)
-		}
-		proxy.Transport = transport
-		proxyErrorLimiter := &errorLogLimiter{}
-		proxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, proxyErr error) {
-			http.Error(w, "Bad Gateway", http.StatusBadGateway)
-			logNow, suppressed := proxyErrorLimiter.shouldLog(time.Now())
-			if !logNow {
-				return
-			}
-			if suppressed > 0 {
-				errLog.Printf("proxy_error handler=%q path=%q err=%v suppressed=%d", handler, req.URL.Path, proxyErr, suppressed)
-				return
-			}
-			errLog.Printf("proxy_error handler=%q path=%q err=%v", handler, req.URL.Path, proxyErr)
-		}
-
-		var wsProxy *httputil.ReverseProxy
-		if r.WebsocketHandler != nil {
-			wsCfg := *r.WebsocketHandler
-			wsTargetURL := handlerURL(wsCfg)
-			wsTarget := wsTargetURL.String()
-			wsProxy = httputil.NewSingleHostReverseProxy(wsTargetURL)
-			wsProxy.BufferPool = reverseProxyBufferPool
-			configureRouteProxyDirector(wsProxy, wsTargetURL, prefix, r.RewriteHost)
-			configureLocationHeaderRewrite(wsProxy, locationRewriteRe, locationReplace, rewriteBaseHref, prefix, wsTargetURL.Path, wsTargetURL.Host)
-			wsTransport, wsTransportErr := getOrCreateRouteTransport(transportCache, wsCfg, false)
-			if wsTransportErr != nil {
-				return nil, fmt.Errorf("configure websocket transport for path %q: %w", prefix, wsTransportErr)
-			}
-			wsProxy.Transport = wsTransport
-			wsProxyErrorLimiter := &errorLogLimiter{}
-			wsProxy.ErrorHandler = func(w http.ResponseWriter, req *http.Request, proxyErr error) {
-				http.Error(w, "Bad Gateway", http.StatusBadGateway)
-				logNow, suppressed := wsProxyErrorLimiter.shouldLog(time.Now())
-				if !logNow {
-					return
-				}
-				if suppressed > 0 {
-					errLog.Printf("websocket_proxy_error handler=%q path=%q err=%v suppressed=%d", wsTarget, req.URL.Path, proxyErr, suppressed)
-					return
-				}
-				errLog.Printf("websocket_proxy_error handler=%q path=%q err=%v", wsTarget, req.URL.Path, proxyErr)
-			}
-		}
-
-		routes = append(routes, routeProxy{
-			prefix:            prefix,
-			proxy:             proxy,
-			websocketProxy:    wsProxy,
-			allowedIPv4Ranges: allowedIPv4Ranges,
-		})
 	}
 
 	sort.Slice(routes, func(i, j int) bool {
 		return len(routes[i].prefix) > len(routes[j].prefix)
 	})
-
 	return routes, nil
+}
+
+type routeProxyBuilder struct {
+	transports map[string]http.RoundTripper
+	errLog     *log.Logger
+}
+
+func (b routeProxyBuilder) appendRoute(routes []routeProxy, r *Route) ([]routeProxy, error) {
+	entry := routeProxy{
+		prefix:            normalizeRoutePrefix(r.Path),
+		allowedIPv4Ranges: normalizeIPv4Ranges(r.AllowedIPv4Ranges),
+	}
+	redirect := strings.TrimSpace(r.Redirect)
+	if redirect != "" {
+		redirectEntry := entry
+		redirectEntry.redirectTarget = redirect
+		routes = append(routes, redirectEntry)
+	}
+
+	if r.Handler == nil {
+		if redirect == "" {
+			return nil, fmt.Errorf("route for path %q has no handler", entry.prefix)
+		}
+		return routes, nil
+	}
+	handler := *r.Handler
+	if strings.EqualFold(strings.TrimSpace(handler.Protocol), "file") {
+		local, err := newLocalFileHandler(entry.prefix, handler.Path, r.Browse)
+		if err != nil {
+			return nil, fmt.Errorf("configure local file handler for path %q: %w", entry.prefix, err)
+		}
+		entry.localHandler = local
+		return append(routes, entry), nil
+	}
+
+	if err := b.buildUpstreamProxies(&entry, handler, r); err != nil {
+		return nil, err
+	}
+	return append(routes, entry), nil
+}
+
+func (b routeProxyBuilder) buildUpstreamProxies(entry *routeProxy, handler Handler, r *Route) error {
+	rewrites, err := compileProxyRewrites(entry.prefix, r)
+	if err != nil {
+		return err
+	}
+
+	entry.proxy, err = b.newReverseProxy(handler, rewrites, false)
+	if err != nil {
+		return fmt.Errorf("configure transport for path %q: %w", entry.prefix, err)
+	}
+	if r.WebsocketHandler != nil {
+		entry.websocketProxy, err = b.newReverseProxy(*r.WebsocketHandler, rewrites, true)
+		if err != nil {
+			return fmt.Errorf("configure websocket transport for path %q: %w", entry.prefix, err)
+		}
+	}
+	return nil
+}
+
+type proxyRewrites struct {
+	prefix      string
+	host        string
+	location    *regexp.Regexp
+	replacement string
+	baseHref    bool
+}
+
+func compileProxyRewrites(prefix string, r *Route) (proxyRewrites, error) {
+	rewrites := proxyRewrites{
+		prefix: prefix,
+		host:   r.RewriteHost,
+	}
+	if r.RewriteLocation != nil {
+		compiled, err := regexp.Compile(normalizeRegexPattern(r.RewriteLocation.Match))
+		if err != nil {
+			return proxyRewrites{}, fmt.Errorf("compile rewrite_location.match for path %q: %w", prefix, err)
+		}
+		rewrites.location = compiled
+		rewrites.replacement = r.RewriteLocation.Replace
+	}
+	// Rewriting HTML buffers the response body, so it remains opt-in.
+	rewrites.baseHref = r.RewriteBaseHref != nil && *r.RewriteBaseHref
+	return rewrites, nil
+}
+
+func (b routeProxyBuilder) newReverseProxy(handler Handler, rewrites proxyRewrites, websocket bool) (*httputil.ReverseProxy, error) {
+	target := handlerURL(handler)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.BufferPool = reverseProxyBufferPool
+	configureRouteProxyDirector(proxy, target, rewrites.prefix, rewrites.host)
+	configureLocationHeaderRewrite(
+		proxy,
+		rewrites.location,
+		rewrites.replacement,
+		rewrites.baseHref,
+		rewrites.prefix,
+		target.Path,
+		target.Host,
+	)
+	transport, err := getOrCreateRouteTransport(b.transports, handler, !websocket)
+	if err != nil {
+		return nil, err
+	}
+	proxy.Transport = transport
+	event := "proxy_error"
+	if websocket {
+		event = "websocket_proxy_error"
+	}
+	proxy.ErrorHandler = newProxyErrorHandler(b.errLog, event, target.String())
+	return proxy, nil
+}
+
+func newProxyErrorHandler(errLog *log.Logger, event, target string) func(http.ResponseWriter, *http.Request, error) {
+	limiter := &errorLogLimiter{}
+	return func(w http.ResponseWriter, req *http.Request, err error) {
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		logNow, suppressed := limiter.shouldLog(time.Now())
+		if !logNow {
+			return
+		}
+		if suppressed > 0 {
+			errLog.Printf("%s handler=%q path=%q err=%v suppressed=%d", event, target, req.URL.Path, err, suppressed)
+			return
+		}
+		errLog.Printf("%s handler=%q path=%q err=%v", event, target, req.URL.Path, err)
+	}
 }
 
 func newRouteSet(routes []routeProxy) *routeSet {

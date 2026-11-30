@@ -234,10 +234,21 @@ func handleProxyTransport(handler Handler, forceAttemptHTTP2 bool) (http.RoundTr
 	base.TLSHandshakeTimeout = 10 * time.Second
 	base.ResponseHeaderTimeout = upstreamHeaderTimeout
 	base.ExpectContinueTimeout = 1 * time.Second
+	base.DialContext = newUpstreamDialContext(handler)
+
+	if usesTLSHandler(handler.Protocol) {
+		if err := configureUpstreamTLS(base, handler); err != nil {
+			return nil, err
+		}
+	}
+	return base, nil
+}
+
+func newUpstreamDialContext(handler Handler) func(context.Context, string, string) (net.Conn, error) {
 	addresses := append([]string(nil), handler.IPv4Addresses...)
 	port := strconv.Itoa(handler.Port)
 	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
-	base.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+	return func(ctx context.Context, network, _ string) (net.Conn, error) {
 		conn, err := dialHandler(ctx, dialer.DialContext, network, addresses, port)
 		if err != nil {
 			return nil, fmt.Errorf("dial handler %s:%s: %w", handler.Hostname, port, err)
@@ -247,61 +258,64 @@ func handleProxyTransport(handler Handler, forceAttemptHTTP2 bool) (http.RoundTr
 		}
 		return conn, nil
 	}
+}
 
-	if usesTLSHandler(handler.Protocol) {
-		if base.TLSClientConfig == nil {
-			base.TLSClientConfig = &tls.Config{}
-		} else {
-			base.TLSClientConfig = base.TLSClientConfig.Clone()
+func configureUpstreamTLS(transport *http.Transport, handler Handler) error {
+	cfg := &tls.Config{}
+	if transport.TLSClientConfig != nil {
+		cfg = transport.TLSClientConfig.Clone()
+	}
+	transport.TLSClientConfig = cfg
+	if handler.Hostname != "" {
+		cfg.ServerName = handler.Hostname
+	}
+	trust := handler.TrustedCA
+	if trust == nil {
+		return nil
+	}
+	if !trust.PinCert {
+		pool, err := loadTrustedCertPool(trust.File)
+		if err != nil {
+			return fmt.Errorf("load trusted_ca %q from %s: %w", trust.Name, trust.File, err)
 		}
-		if handler.Hostname != "" {
-			base.TLSClientConfig.ServerName = handler.Hostname
-		}
-		if handler.TrustedCA != nil {
-			if handler.TrustedCA.PinCert {
-				pinnedCerts, err := loadPinnedCerts(handler.TrustedCA.File)
-				if err != nil {
-					return nil, fmt.Errorf("load pinned cert %q from %s: %w", handler.TrustedCA.Name, handler.TrustedCA.File, err)
-				}
-				base.TLSClientConfig.InsecureSkipVerify = true
-				base.TLSClientConfig.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-					if len(rawCerts) == 0 {
-						return fmt.Errorf("no peer certificates presented")
-					}
+		cfg.RootCAs = pool
+		return nil
+	}
+	pinnedCerts, err := loadPinnedCerts(trust.File)
+	if err != nil {
+		return fmt.Errorf("load pinned cert %q from %s: %w", trust.Name, trust.File, err)
+	}
+	cfg.InsecureSkipVerify = true
+	hostname := handler.Hostname
+	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error { // #nosec G123 -- No client session cache is configured, so upstream TLS sessions cannot resume.
+		return verifyPinnedPeer(rawCerts, hostname, pinnedCerts)
+	}
+	return nil
+}
 
-					leafCert, err := x509.ParseCertificate(rawCerts[0])
-					if err != nil {
-						return fmt.Errorf("parse peer leaf certificate: %w", err)
-					}
-
-					now := time.Now()
-					if now.Before(leafCert.NotBefore) || now.After(leafCert.NotAfter) {
-						return fmt.Errorf("peer certificate is not valid at current time")
-					}
-
-					if handler.Hostname != "" {
-						if err := app.VerifyCertificateHostname(leafCert, handler.Hostname); err != nil {
-							return fmt.Errorf("peer certificate hostname mismatch: %w", err)
-						}
-					}
-
-					for _, pinned := range pinnedCerts {
-						if bytes.Equal(pinned.Raw, leafCert.Raw) {
-							return nil
-						}
-					}
-					return fmt.Errorf("peer leaf certificate does not match pinned certificate")
-				}
-			} else {
-				pool, err := loadTrustedCertPool(handler.TrustedCA.File)
-				if err != nil {
-					return nil, fmt.Errorf("load trusted_ca %q from %s: %w", handler.TrustedCA.Name, handler.TrustedCA.File, err)
-				}
-				base.TLSClientConfig.RootCAs = pool
-			}
+func verifyPinnedPeer(rawCerts [][]byte, hostname string, pinnedCerts []*x509.Certificate) error {
+	if len(rawCerts) == 0 {
+		return fmt.Errorf("no peer certificates presented")
+	}
+	leafCert, err := x509.ParseCertificate(rawCerts[0])
+	if err != nil {
+		return fmt.Errorf("parse peer leaf certificate: %w", err)
+	}
+	now := time.Now()
+	if now.Before(leafCert.NotBefore) || now.After(leafCert.NotAfter) {
+		return fmt.Errorf("peer certificate is not valid at current time")
+	}
+	if hostname != "" {
+		if err := app.VerifyCertificateHostname(leafCert, hostname); err != nil {
+			return fmt.Errorf("peer certificate hostname mismatch: %w", err)
 		}
 	}
-	return base, nil
+	for _, pinned := range pinnedCerts {
+		if bytes.Equal(pinned.Raw, leafCert.Raw) {
+			return nil
+		}
+	}
+	return fmt.Errorf("peer leaf certificate does not match pinned certificate")
 }
 
 func dialHandler(

@@ -6,12 +6,178 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/http/httputil"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+func TestBuildRouteProxiesOutput(t *testing.T) {
+	t.Parallel()
+
+	upstream := &Handler{Protocol: "https", Hostname: "upstream.example", Port: 443, Path: "/base"}
+	websocket := &Handler{Protocol: "wss", Hostname: upstream.Hostname, Port: upstream.Port, Path: "/socket"}
+	cfg := &Config{Routes: []Route{
+		{Path: "/", Redirect: " /home ", Handler: upstream},
+		{
+			Path: " /api/ ", Handler: upstream, WebsocketHandler: websocket, RewriteHost: "rewritten.example",
+			AllowedIPv4Ranges: []IPv4Range{{Start: 2, End: 3}, {Start: 1, End: 2}},
+			RewriteLocation:   &RewriteLocation{Match: "^/old$", Replace: "/new"},
+		},
+		{Path: "/file", Handler: &Handler{Protocol: " FILE ", Path: "."}},
+	}}
+	routes, err := buildRouteProxies(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeRouteProxies(routes) })
+	if len(routes) != 4 {
+		t.Fatalf("got %d routes, want 4", len(routes))
+	}
+	if routes[0].prefix != "/file" || routes[0].localHandler == nil || routes[1].prefix != "/api" {
+		t.Fatalf("unexpected file/API route output: %+v", routes[:2])
+	}
+	if routes[2].prefix != "/" || routes[2].redirectTarget != "/home" || routes[3].prefix != "/" {
+		t.Fatalf("unexpected root route output: %+v", routes[2:])
+	}
+	api := routes[1]
+	assertRouteProxy(t, api.proxy, "/base/item", true)
+	assertRouteProxy(t, api.websocketProxy, "/socket/item", false)
+	if routes[3].proxy == nil || api.proxy.Transport != routes[3].proxy.Transport {
+		t.Fatal("matching HTTP backends did not share the build's transport")
+	}
+	if !slices.Equal(api.allowedIPv4Ranges, []IPv4Range{{Start: 1, End: 3}}) {
+		t.Fatalf("allow-list = %v, want merged range [1,3]", api.allowedIPv4Ranges)
+	}
+}
+
+func assertRouteProxy(t *testing.T, proxy *httputil.ReverseProxy, path string, wantHTTP2 bool) {
+	t.Helper()
+	if proxy == nil || proxy.BufferPool == nil || proxy.ErrorHandler == nil {
+		t.Fatal("reverse proxy construction is incomplete")
+	}
+	transport, ok := proxy.Transport.(*http.Transport)
+	if !ok || transport.ForceAttemptHTTP2 != wantHTTP2 {
+		t.Fatalf("unexpected transport %T for path %q, HTTP/2=%t", proxy.Transport, path, wantHTTP2)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://frontend.example/api/item?q=1", nil)
+	proxy.Director(req)
+	if req.URL.Path != path || req.URL.RawQuery != "q=1" || req.Host != "rewritten.example" {
+		t.Fatalf("director produced URL=%s Host=%q", req.URL, req.Host)
+	}
+	resp := &http.Response{Header: http.Header{"Location": {"/old"}}, Request: req}
+	if err := proxy.ModifyResponse(resp); err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.Header.Get("Location"); got != "/new" {
+		t.Fatalf("Location = %q, want /new", got)
+	}
+}
+
+func TestBuildRouteProxiesRejectsPartialOutput(t *testing.T) {
+	t.Parallel()
+
+	httpBackend := &Handler{Protocol: "http", Hostname: "upstream.example", Port: 80}
+	badTrust := &Handler{Protocol: "https", TrustedCA: &TrustedCA{Name: "invalid", File: "testdata/missing-cert.pem"}}
+	for _, tc := range []struct {
+		name string
+		bad  Route
+		want string
+	}{
+		{name: "missing handler", want: `route for path "/bad" has no handler`},
+		{
+			name: "invalid location pattern",
+			bad:  Route{Handler: badTrust, RewriteLocation: &RewriteLocation{Match: "["}},
+			want: `compile rewrite_location.match for path "/bad"`,
+		},
+		{
+			name: "invalid http trust", bad: Route{Handler: badTrust},
+			want: `configure transport for path "/bad": load trusted_ca "invalid"`,
+		},
+		{
+			name: "invalid websocket trust", bad: Route{Handler: httpBackend, WebsocketHandler: badTrust},
+			want: `configure websocket transport for path "/bad": load trusted_ca "invalid"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.bad.Path = "bad/"
+			cfg := &Config{Routes: []Route{{Path: "/", Handler: httpBackend}, tc.bad}}
+			routes, err := buildRouteProxies(cfg, nil)
+			if routes != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("routes = %v, error = %v; want nil routes and %q", routes, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCloseRouteProxies(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(backend.Close)
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	proxy := &httputil.ReverseProxy{Transport: transport}
+
+	closer := &countingRouteTransport{}
+	custom := &httputil.ReverseProxy{Transport: closer}
+	routes := []routeProxy{
+		{proxy: proxy, websocketProxy: proxy},
+		{proxy: custom},
+		{proxy: &httputil.ReverseProxy{}, websocketProxy: custom},
+	}
+	assertConnectionReuse(t, transport, backend.URL, false)
+	assertConnectionReuse(t, transport, backend.URL, true)
+	closeRouteProxies(routes)
+	assertConnectionReuse(t, transport, backend.URL, false)
+	if closer.calls != 2 {
+		t.Fatalf("custom transport received %d cleanup calls, want one per proxy", closer.calls)
+	}
+}
+
+func assertConnectionReuse(t *testing.T, tr *http.Transport, url string, want bool) {
+	t.Helper()
+	got := make(chan bool, 1)
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { got <- info.Reused },
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case reused := <-got:
+		if reused != want {
+			t.Fatalf("connection reused = %t, want %t", reused, want)
+		}
+	default:
+		t.Fatal("round trip did not report a connection")
+	}
+}
+
+type countingRouteTransport struct {
+	calls int
+}
+
+func (*countingRouteTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unexpected round trip")
+}
+
+func (t *countingRouteTransport) CloseIdleConnections() {
+	t.calls++
+}
 
 func TestRequestRouterOnHTTPAndHTTPS(t *testing.T) {
 	t.Parallel()
