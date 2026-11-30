@@ -23,7 +23,7 @@ import (
 //	  broken_link        (symlink → nonexistent)
 //
 // It also creates secret.txt one level above base.
-// Returns (baseDir, secretPath, cleanup).
+// Returns (baseDir, secretPath).
 func setupTestFileTree(t *testing.T) (baseDir, secretPath string) {
 	t.Helper()
 	root := t.TempDir()
@@ -64,21 +64,6 @@ func setupTestFileTree(t *testing.T) (baseDir, secretPath string) {
 	return baseDir, secretPath
 }
 
-// --- resolveTargetPath unit tests ---
-
-func TestResolveTargetPath_RegularFile(t *testing.T) {
-	baseDir, _ := setupTestFileTree(t)
-	h := &localFileHandler{basePath: baseDir}
-
-	got, err := h.resolveTargetPath("file.txt")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.HasSuffix(got, "file.txt") {
-		t.Errorf("got %q, want path ending in file.txt", got)
-	}
-}
-
 func TestLocalFileHandlerDirectories(t *testing.T) {
 	t.Parallel()
 
@@ -98,8 +83,15 @@ func TestLocalFileHandlerDirectories(t *testing.T) {
 		contains string
 		status   int
 	}{
-		{name: "canonical redirect", path: "/files/subdir", location: "/files/subdir/", status: http.StatusMovedPermanently},
+		{
+			name: "canonical redirect", path: "/files/subdir",
+			location: "/files/subdir/", status: http.StatusMovedPermanently,
+		},
 		{name: "directory index", path: "/files/subdir/", contains: "index fixture", status: http.StatusOK},
+		{
+			name: "explicit index redirect", path: "/files/subdir/index.html?view=1",
+			location: "./?view=1", status: http.StatusMovedPermanently,
+		},
 		{name: "directory listing", path: "/files/", contains: `href="/files/subdir/"`, status: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,83 +109,95 @@ func TestLocalFileHandlerDirectories(t *testing.T) {
 	}
 }
 
-func TestResolveTargetPath_SymlinkInsideBase(t *testing.T) {
-	baseDir, _ := setupTestFileTree(t)
-	h := &localFileHandler{basePath: baseDir}
+func TestLocalFileHandlerIndexLinkPolicy(t *testing.T) {
+	t.Parallel()
 
-	got, err := h.resolveTargetPath("link_inside")
-	if err != nil {
-		t.Fatalf("symlink inside base should be allowed, got error: %v", err)
+	base, outsideFile := setupTestFileTree(t)
+	link := filepath.Join(base, "subdir", "index.html")
+	if err := os.Symlink(filepath.Join("..", "file.txt"), link); err != nil {
+		t.Fatal(err)
 	}
-	// The returned path must be the resolved real path (file.txt), inside base.
-	if !strings.Contains(got, baseDir) {
-		t.Errorf("resolved path %q should be under baseDir %q", got, baseDir)
+	if err := os.Symlink("subdir", filepath.Join(base, "directory-link")); err != nil {
+		t.Fatal(err)
 	}
-}
-
-// TestResolveTargetPath_SymlinkEscapeRelative is the regression test for the
-// HIGH-severity symlink escape vulnerability fixed in commit 1e91259.
-// A symlink inside the served directory that points outside via relative path
-// (../secret.txt) must be blocked with a "path escapes base directory" error.
-func TestResolveTargetPath_SymlinkEscapeRelative(t *testing.T) {
-	baseDir, _ := setupTestFileTree(t)
-	h := &localFileHandler{basePath: baseDir}
-
-	_, err := h.resolveTargetPath("link_escape")
-	if err == nil {
-		t.Fatal("expected error for relative symlink escape, got nil")
+	handler := newTestHandler(t, base)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/directory-link/", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "hello" {
+		t.Fatalf("in-tree directory and index links: got %d %q, want 200 hello", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(err.Error(), "path escapes base directory") {
-		t.Errorf("expected 'path escapes base directory' error, got: %v", err)
+
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
 	}
-}
-
-// TestResolveTargetPath_SymlinkEscapeAbsolute verifies that a symlink pointing
-// to an absolute path outside the base directory is also blocked.
-func TestResolveTargetPath_SymlinkEscapeAbsolute(t *testing.T) {
-	baseDir, _ := setupTestFileTree(t)
-	h := &localFileHandler{basePath: baseDir}
-
-	_, err := h.resolveTargetPath("link_abs_escape")
-	if err == nil {
-		t.Fatal("expected error for absolute symlink escape, got nil")
+	if err := os.Symlink(outsideFile, link); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "path escapes base directory") {
-		t.Errorf("expected 'path escapes base directory' error, got: %v", err)
-	}
-}
-
-// TestResolveTargetPath_PathTraversal checks that lexical traversal via ../ in
-// the URL path is also blocked (belt-and-suspenders with the symlink check).
-func TestResolveTargetPath_PathTraversal(t *testing.T) {
-	baseDir, _ := setupTestFileTree(t)
-	h := &localFileHandler{basePath: baseDir}
-
-	_, err := h.resolveTargetPath("../secret.txt")
-	if err == nil {
-		t.Fatal("expected error for ../ path traversal, got nil")
+	for _, tc := range []struct {
+		name        string
+		browse      bool
+		status      int
+		wantListing bool
+	}{
+		{name: "browse disabled", status: http.StatusNotFound},
+		{name: "browse enabled", browse: true, status: http.StatusOK, wantListing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, err := newLocalFileHandler("/", base, tc.browse)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/subdir/", nil))
+			body := rec.Body.String()
+			if rec.Code != tc.status {
+				t.Errorf("status = %d, want %d", rec.Code, tc.status)
+			}
+			if got := strings.Contains(body, `href="/subdir/inner.txt"`); got != tc.wantListing {
+				t.Errorf("listing = %t, want %t (body %q)", got, tc.wantListing, body)
+			}
+			if strings.Contains(body, "secret-content") || strings.Contains(body, outsideFile) {
+				t.Error("response exposed the outside index target")
+			}
+		})
 	}
 }
 
-// TestResolveTargetPath_BrokenSymlink verifies that a symlink whose target does
-// not exist returns os.ErrNotExist (so the HTTP handler sends 404, not 403).
-func TestResolveTargetPath_BrokenSymlink(t *testing.T) {
-	baseDir, _ := setupTestFileTree(t)
-	h := &localFileHandler{basePath: baseDir}
+func TestLocalFileHandlerUsesCurrentRoot(t *testing.T) {
+	t.Parallel()
 
-	_, err := h.resolveTargetPath("broken_link")
-	if err == nil {
-		t.Fatal("expected error for broken symlink, got nil")
+	parent := t.TempDir()
+	base := filepath.Join(parent, "served")
+	handler := newTestHandler(t, base)
+	request := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/file.txt", nil))
+		return rec
 	}
-	// Must wrap os.ErrNotExist so ServeHTTP returns 404.
-	if !isNotExist(err) {
-		t.Errorf("expected error wrapping os.ErrNotExist, got: %v", err)
+	if rec := request(); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing root status = %d, want 404", rec.Code)
 	}
-}
 
-// isNotExist mirrors os.IsNotExist but works with wrapped errors.
-func isNotExist(err error) bool {
-	return os.IsNotExist(err) || strings.Contains(err.Error(), "not found")
+	writeRoot := func(body string) {
+		t.Helper()
+		if err := os.Mkdir(base, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(base, "file.txt"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRoot("first")
+	if rec := request(); rec.Code != http.StatusOK || rec.Body.String() != "first" {
+		t.Fatalf("initial root: got %d %q, want 200 first", rec.Code, rec.Body.String())
+	}
+	if err := os.Rename(base, filepath.Join(parent, "previous")); err != nil {
+		t.Fatal(err)
+	}
+	writeRoot("second")
+	if rec := request(); rec.Code != http.StatusOK || rec.Body.String() != "second" {
+		t.Fatalf("replacement root: got %d %q, want 200 second", rec.Code, rec.Body.String())
+	}
 }
 
 // --- ServeHTTP integration tests ---
@@ -223,6 +227,54 @@ func TestServeHTTP_RegularFile(t *testing.T) {
 	}
 }
 
+func TestLocalFileHandlerFileResponses(t *testing.T) {
+	t.Parallel()
+
+	base, _ := setupTestFileTree(t)
+	if err := os.WriteFile(filepath.Join(base, "notes%20draft.txt"), []byte("literal percent"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handler := newTestHandler(t, base)
+	for _, tc := range []struct {
+		name         string
+		method       string
+		path         string
+		rangeHeader  string
+		contentRange string
+		body         string
+		status       int
+	}{
+		{
+			name: "partial content", method: http.MethodGet, path: "/file.txt", rangeHeader: "bytes=1-3",
+			contentRange: "bytes 1-3/5", body: "ell", status: http.StatusPartialContent,
+		},
+		{name: "head", method: http.MethodHead, path: "/file.txt", status: http.StatusOK},
+		{
+			name: "literal percent", method: http.MethodGet, path: "/notes%2520draft.txt",
+			body: "literal percent", status: http.StatusOK,
+		},
+		{
+			name: "unsupported method", method: http.MethodPost, path: "/file.txt",
+			body: "Method Not Allowed\n", status: http.StatusMethodNotAllowed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.rangeHeader != "" {
+				req.Header.Set("Range", tc.rangeHeader)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.status || rec.Body.String() != tc.body {
+				t.Errorf("got %d %q, want %d %q", rec.Code, rec.Body.String(), tc.status, tc.body)
+			}
+			if got := rec.Header().Get("Content-Range"); got != tc.contentRange {
+				t.Errorf("Content-Range = %q, want %q", got, tc.contentRange)
+			}
+		})
+	}
+}
+
 func TestServeHTTP_SymlinkInsideBase(t *testing.T) {
 	baseDir, _ := setupTestFileTree(t)
 	h := newTestHandler(t, baseDir)
@@ -231,8 +283,17 @@ func TestServeHTTP_SymlinkInsideBase(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Errorf("symlink inside base: want 200, got %d", rec.Code)
+	if rec.Code != http.StatusOK || rec.Body.String() != "hello" {
+		t.Errorf("symlink inside base: got %d %q, want 200 hello", rec.Code, rec.Body.String())
+	}
+
+	if err := os.Symlink(filepath.Join(baseDir, "file.txt"), filepath.Join(baseDir, "absolute-link")); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/absolute-link", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("absolute in-tree link: got %d, want 403", rec.Code)
 	}
 }
 
@@ -295,15 +356,14 @@ func TestServeHTTP_PathTraversalBlocked(t *testing.T) {
 	baseDir, _ := setupTestFileTree(t)
 	h := newTestHandler(t, baseDir)
 
-	// net/http normalises %2F, but double-dot traversal after URL decoding
-	// should still be blocked.
+	// Parent components in the decoded URL are invalid, not silently cleaned.
 	for _, path := range []string{"/../secret.txt", "/%2e%2e/secret.txt"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 
-		if rec.Code == http.StatusOK {
-			t.Errorf("path traversal %q: expected non-200 response, got 200 (body: %s)", path, rec.Body.String())
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("path %q: got %d, want 400", path, rec.Code)
 		}
 		if strings.Contains(rec.Body.String(), "secret-content") {
 			t.Errorf("path traversal %q: secret file content leaked", path)

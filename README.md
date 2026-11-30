@@ -162,6 +162,7 @@ Rules:
 - `rewrite_base_href` is optional (boolean, default `true`) and supported only for proxy handlers.
 - When `rewrite_base_href: true` (default), `webd` injects or updates the HTML `<base href>` tag in the response document `<head>` to match the frontend route path plus handler subpath, ensuring relative links work correctly in proxied content.
 - Set `rewrite_base_href: false` to disable automatic base href rewriting for a specific route.
+- Rewriting applies only to full, unencoded HTML responses up to 1 MiB. Larger bodies stream unchanged. When the length is unknown, `webd` reads at most 1 MiB plus one byte before deciding whether to rewrite or stream.
 - Most specific `path` wins (longest prefix match).
 
 YAML templates (resolved by `webctl reload` before writing runtime JSON):
@@ -554,6 +555,10 @@ Runtime behavior highlights:
   - `webd-ops` for operational events (startup/load/reload/signal)
   - `webd-access` for per-request access entries
 - TLS cert/key and routes are reloaded in-process on `SIGHUP`.
+- Route and certificate reloads are independent. If either fails, `webd` keeps the last working version of that item. At startup, a temporary self-signed certificate is used only if both configured TLS files are absent; an incomplete or invalid pair is a startup error.
+- HTTP and HTTPS allow 10 seconds for inbound request headers and 90 seconds between requests on an idle HTTP keep-alive connection. Upstream dialing has a 30-second budget shared across configured addresses, and upstream response headers have a separate 30-second limit after the request is sent. These limits do not set a deadline on response bodies or an idle or lifetime limit on established WebSockets.
+- On `SIGTERM`, `SIGINT`, or unexpected listener failure, `webd` stops both listeners, closes established WebSockets, and gives active HTTP requests up to 10 seconds to finish before closing remaining HTTP connections.
+- Local file routes use the configured directory as their root for files, indexes, and listings. Relative symlinks may resolve within that root; absolute symlinks and links outside it are not followed. An unavailable or blocked index falls back to a directory listing when browsing is enabled, and to 404 otherwise.
 - `webctl reload` resolves handler hostnames and writes runtime config with route `path` plus decomposed `handler` targets including `protocol`, `hostname`, `port`, `path`, and `ipv4_addresses`.
 - `webctl reload` verifies each HTTPS handler against its configured local trusted CA bundle, extracts the validating intermediate/root certificates when possible, and stages them at `/run/webd/ca-<name>.crt`.
 - During reload, if a backend TLS certificate fetch fails, the handler proceeds without the pinned CA (non-fatal), allowing configuration deployment even when backends are temporarily unreachable.
@@ -573,8 +578,8 @@ Implementation call flow:
 
 Server startup (`webd`):
 
-1. `cmd/webd/main.go:main` initializes logging, rejects flags/subcommands, checks runtime EUID range, and verifies required runtime files in `/run/webd`.
-2. `main` builds `server.RunOptions` and calls `internal/server/server.go:Run`.
+1. `cmd/webd/main.go` initializes logging, rejects flags/subcommands, and checks the runtime EUID range.
+2. The daemon builds `server.RunOptions` and calls `internal/server/run.go:Run` with a context canceled by `SIGINT` or `SIGTERM`.
 3. `Run` loads runtime JSON, validates config, builds route handlers with `buildRouteProxies`, and starts both HTTP and HTTPS listeners.
 4. The request router in `internal/server/handler.go` serves ACME challenge requests first, then applies global HTTP→HTTPS redirects for non-ACME cleartext requests, then evaluates configured routes.
 5. Proxy routes use `httputil.ReverseProxy` with forwarded-header enrichment (`handleProxyForwardedHeaders`) and transport dialing over staged IPv4 addresses (`handleProxyTransport`) to avoid request-time DNS lookups.

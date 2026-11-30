@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -23,16 +24,21 @@ type certReloader struct {
 
 func newCertReloader(certPath, keyPath string) (*certReloader, error) {
 	cr := &certReloader{certPath: certPath, keyPath: keyPath}
-	if err := cr.Reload(); err != nil {
-		// If cert files don't exist, create a temporary self-signed certificate
-		// This allows ACME-only mode (serving challenges via HTTP on port 80)
-		if os.IsNotExist(err) {
-			if err := createTemporarySelfSignedCert(cr); err != nil {
-				return nil, fmt.Errorf("create temporary self-signed cert: %w", err)
-			}
-			return cr, nil
-		}
+	err := cr.Reload()
+	if err == nil {
+		return cr, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	// Bootstrap only when neither configured directory entry exists.
+	_, certErr := os.Lstat(certPath)
+	_, keyErr := os.Lstat(keyPath)
+	if !errors.Is(certErr, os.ErrNotExist) || !errors.Is(keyErr, os.ErrNotExist) {
+		return nil, err
+	}
+	if bootstrapErr := createTemporarySelfSignedCert(cr); bootstrapErr != nil {
+		return nil, fmt.Errorf("create temporary self-signed cert: %w", bootstrapErr)
 	}
 	return cr, nil
 }

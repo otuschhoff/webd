@@ -275,7 +275,7 @@ func BenchmarkAccessLogMiddleware(b *testing.B) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	handler := accessLogMiddleware(next, logger)
+	handler := accessLogMiddleware(next, logger, nil)
 	req := &http.Request{
 		Method:     http.MethodGet,
 		Header:     make(http.Header),

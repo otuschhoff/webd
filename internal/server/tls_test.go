@@ -10,6 +10,46 @@ import (
 	"testing"
 )
 
+func TestNewCertReloaderBootstrapsOnlyWhenBothAbsent(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name            string
+		hasCert, hasKey bool
+	}{
+		{name: "both absent"},
+		{name: "only cert", hasCert: true},
+		{name: "only key", hasKey: true},
+		{name: "malformed pair", hasCert: true, hasKey: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+			for name, present := range map[string]bool{certPath: tc.hasCert, keyPath: tc.hasKey} {
+				if present {
+					if err := os.WriteFile(name, []byte("not PEM"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			cr, err := newCertReloader(certPath, keyPath)
+			if tc.hasCert || tc.hasKey {
+				if err == nil {
+					t.Fatal("incomplete or malformed pair was accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			cert, err := cr.GetCertificate(nil)
+			if err != nil || len(cert.Certificate) == 0 {
+				t.Fatalf("bootstrap certificate not available: %v", err)
+			}
+		})
+	}
+}
+
 func TestCertReloaderKeepsPublishedCertificateOnError(t *testing.T) {
 	t.Parallel()
 

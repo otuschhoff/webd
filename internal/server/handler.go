@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -26,15 +27,17 @@ const (
 	defaultMaxIdleConnsPerHost = 64
 	defaultMaxConnsPerHost     = 256
 	defaultIdleConnTimeout     = 90 * time.Second
+	upstreamDialTimeout        = 30 * time.Second
+	upstreamHeaderTimeout      = 30 * time.Second
 )
 
-func newRequestRouter(activeRoutes *atomic.Value, errLog *log.Logger, httpsAddr string) http.Handler {
+func newRequestRouter(activeRoutes *atomic.Pointer[routeSet], errLog *log.Logger, httpsAddr string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handleIncomingRequest(w, r, activeRoutes, errLog, httpsAddr)
 	})
 }
 
-func handleIncomingRequest(w http.ResponseWriter, r *http.Request, activeRoutes *atomic.Value, errLog *log.Logger, httpsAddr string) {
+func handleIncomingRequest(w http.ResponseWriter, r *http.Request, activeRoutes *atomic.Pointer[routeSet], errLog *log.Logger, httpsAddr string) {
 	if handleACMEChallengeRequest(w, r, errLog) {
 		return
 	}
@@ -42,7 +45,7 @@ func handleIncomingRequest(w http.ResponseWriter, r *http.Request, activeRoutes 
 		return
 	}
 
-	routesNow := activeRoutes.Load().(routeSet)
+	routesNow := activeRoutes.Load()
 	if handleRouteRequest(w, r, routesNow.matcher, errLog) {
 		return
 	}
@@ -229,35 +232,20 @@ func handleProxyTransport(handler Handler, forceAttemptHTTP2 bool) (http.RoundTr
 	base.MaxConnsPerHost = defaultMaxConnsPerHost
 	base.ForceAttemptHTTP2 = forceAttemptHTTP2
 	base.TLSHandshakeTimeout = 10 * time.Second
+	base.ResponseHeaderTimeout = upstreamHeaderTimeout
 	base.ExpectContinueTimeout = 1 * time.Second
 	addresses := append([]string(nil), handler.IPv4Addresses...)
 	port := strconv.Itoa(handler.Port)
-	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
 	base.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-		if len(addresses) == 0 {
-			return nil, fmt.Errorf("no handler IPv4 addresses configured")
+		conn, err := dialHandler(ctx, dialer.DialContext, network, addresses, port)
+		if err != nil {
+			return nil, fmt.Errorf("dial handler %s:%s: %w", handler.Hostname, port, err)
 		}
-		attempts := 0
-		firstIP := ""
-		var firstErr error
-		for _, rawIP := range addresses {
-			attempts++
-			addr := net.JoinHostPort(rawIP, port)
-			conn, err := dialer.DialContext(ctx, network, addr)
-			if err == nil {
-				if handler.AbortiveClose {
-					if tcpConn, ok := conn.(*net.TCPConn); ok {
-						_ = tcpConn.SetLinger(0)
-					}
-				}
-				return conn, nil
-			}
-			if firstErr == nil {
-				firstErr = err
-				firstIP = rawIP
-			}
+		if tcpConn, ok := conn.(*net.TCPConn); ok && handler.AbortiveClose {
+			_ = tcpConn.SetLinger(0)
 		}
-		return nil, fmt.Errorf("dial handler %s:%s failed after %d attempts (first %s: %v)", handler.Hostname, port, attempts, firstIP, firstErr)
+		return conn, nil
 	}
 
 	if usesTLSHandler(handler.Protocol) {
@@ -314,6 +302,36 @@ func handleProxyTransport(handler Handler, forceAttemptHTTP2 bool) (http.RoundTr
 		}
 	}
 	return base, nil
+}
+
+func dialHandler(
+	ctx context.Context,
+	dial func(context.Context, string, string) (net.Conn, error),
+	network string,
+	addresses []string,
+	port string,
+) (net.Conn, error) {
+	if len(addresses) == 0 {
+		return nil, errors.New("no handler ipv4 addresses configured")
+	}
+	ctx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
+	defer cancel()
+	var firstErr error
+	attempts := 0
+	for _, ip := range addresses {
+		if ctx.Err() != nil {
+			break
+		}
+		attempts++
+		conn, err := dial(ctx, network, net.JoinHostPort(ip, port))
+		if err == nil {
+			return conn, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return nil, fmt.Errorf("failed after %d attempts (first %s): %w", attempts, addresses[0], errors.Join(firstErr, ctx.Err()))
 }
 
 func loadPinnedCerts(certPath string) ([]*x509.Certificate, error) {

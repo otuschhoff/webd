@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"webd/internal/app"
 	"webd/internal/server"
@@ -19,34 +24,34 @@ const (
 )
 
 func main() {
-	logs, err := app.New("webd", false)
+	os.Exit(run())
+}
+
+func run() int {
+	logs, err := app.New("webd", true)
 	if err != nil {
-		os.Exit(1)
+		log.Printf("fatal: open webd loggers: %v", err)
+		return 1
 	}
 	defer func() {
-		_ = logs.Close()
+		if err := logs.Close(); err != nil {
+			log.Printf("close webd loggers: %v", err)
+		}
 	}()
-	errLog := logs.Error
-
-	if len(os.Args) != 1 {
-		errLog.Printf("fatal: %v", fmt.Errorf("webd does not accept flags or subcommands; use webctl for control operations"))
-		os.Exit(1)
+	if err := runDaemon(logs); err != nil {
+		logs.Error.Printf("fatal: %v", err)
+		return 1
 	}
+	return 0
+}
 
+func runDaemon(logs *app.LoggerSet) error {
+	if len(os.Args) != 1 {
+		return errors.New("webd does not accept flags or subcommands; use webctl for control operations")
+	}
 	euid := os.Geteuid()
 	if euid < minRuntimeUID || euid > maxRuntimeUID {
-		errLog.Printf("fatal: euid=%d is outside allowed runtime range %d-%d", euid, minRuntimeUID, maxRuntimeUID)
-		os.Exit(1)
-	}
-
-	// TLS key and cert are optional (ACME-only mode will create temporary certs)
-	// Config is optional (empty config for ACME-only mode)
-	// Validate only the TLS key existence if cert exists (they must be paired)
-	if certInfo, certErr := os.Stat(tlsCertPath); certErr == nil && !certInfo.IsDir() {
-		if _, keyErr := os.ReadFile(tlsKeyPath); keyErr != nil {
-			errLog.Printf("fatal: TLS cert exists but key file cannot be read: %v", keyErr)
-			os.Exit(1)
-		}
+		return fmt.Errorf("euid=%d is outside allowed runtime range %d-%d", euid, minRuntimeUID, maxRuntimeUID)
 	}
 
 	opts := server.RunOptions{
@@ -57,8 +62,10 @@ func main() {
 		TLSKeyPath:  tlsKeyPath,
 	}
 
-	if err := server.Run(opts); err != nil {
-		errLog.Printf("fatal: %v", err)
-		os.Exit(1)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := server.Run(ctx, opts, logs); err != nil {
+		return fmt.Errorf("run webd: %w", err)
 	}
+	return nil
 }

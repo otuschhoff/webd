@@ -125,6 +125,19 @@ injectable listeners, system paths, an issuer, or disposable Linux fixtures.
 Linux Actions jobs were configured and validated with `actionlint`; they
 were not run from this macOS checkout.
 
+## Phase 1 verification
+
+| Finding | Implemented behavior and regression coverage |
+|---|---|
+| S1 | Bind both listeners before serving; roll back the first bind if the second fails. Cancellation or listener failure stops both listeners and the reload worker. Drain ordinary requests for up to 10 seconds, force-close remaining connections, and close upgraded tunnels. Route and certificate reloads retain their last good state on failure. Tests exercise startup rollback, peer-listener failure, graceful and forced drain, cancellation during reload, retired transport cleanup, and TLS bootstrap. |
+| S2 | Set inbound request-header and HTTP keep-alive idle limits (10s/90s), and upstream dial and response-header limits (30s each). Address fallback shares one dial budget. Tests exercise stalled headers, idle HTTP, and dial cancellation; established WebSockets have no idle or lifetime limit. |
+| S3 | Rewrite only eligible full HTML responses through a 1 MiB input cap. Pass known oversized bodies through without reading them and replay the bounded prefix for unknown oversized bodies. Tests cover the boundary, pass-through, validators, range and encoding eligibility, and upstream body ownership on read/close errors. |
+| S4 | File requests own a short-lived `os.Root` for file reads, index resolution, and listing metadata. Tests cover normal files, ranges, HEAD, listings, relative links within the root, and rejection of targets outside it. |
+| S5 | Preserve the first final access-log status, informational responses, flushing, and hijacking. Loopback tests verify incremental SSE, a real WebSocket handshake and frame exchange over TLS past HTTP timeouts, correct 101 logging, and tunnel closure at shutdown. |
+| S6 | Widen range adjacency arithmetic and test overlap, containment, adjacency, and gaps at the maximum IPv4 endpoint. The lookup benchmark still reports 0 B/op and 0 allocs/op. |
+
+Verified with build, vet, three shuffled race-test runs, the Go 1.25.4 test suite, and a Linux/amd64 cross-build. The pinned custom lint gate reported zero changed-line diagnostics against `9f5f5ac` on Darwin/arm64 and for Linux/amd64 cross-analysis; both full runs reported 389 diagnostics, down from 401. Native Linux runtime and cgo/libacl jobs were not run locally.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

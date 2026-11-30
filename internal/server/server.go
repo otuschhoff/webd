@@ -3,17 +3,17 @@ package server
 import (
 	"bufio"
 	"bytes"
-	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"html"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"os/signal"
 	"path"
 	"regexp"
 	"sort"
@@ -21,10 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
-
-	"webd/internal/app"
 )
 
 type routeProxy struct {
@@ -92,130 +89,6 @@ func (l *errorLogLimiter) shouldLogUnix(sec int64) (bool, uint64) {
 	}
 	l.suppressed.Add(1)
 	return false, 0
-}
-
-// Run starts the HTTP and HTTPS reverse proxy servers and handles SIGHUP reloads.
-func Run(opts RunOptions) error {
-	logs, err := app.New("webd", true)
-	if err != nil {
-		return fmt.Errorf("setup syslog loggers: %w", err)
-	}
-	defer func() {
-		_ = logs.Close()
-	}()
-
-	opsLog := logs.Ops
-	errLog := logs.Error
-	accessLog := logs.Access
-
-	opsLog.Printf("startup begin pid=%d uid=%d euid=%d", os.Getpid(), os.Getuid(), os.Geteuid())
-	opsLog.Printf("startup paths config=%q tls_cert=%q tls_key=%q", opts.ConfigPath, opts.TLSCertPath, opts.TLSKeyPath)
-
-	cfg, err := LoadJSON(opts.ConfigPath)
-	if err != nil {
-		errLog.Printf("config load failed path=%q err=%v", opts.ConfigPath, err)
-		return fmt.Errorf("config error: %w", err)
-	}
-
-	routes, err := buildRouteProxies(cfg, errLog)
-	if err != nil {
-		errLog.Printf("route config build failed err=%v", err)
-		return fmt.Errorf("route config error: %w", err)
-	}
-	for i, route := range cfg.Routes {
-		ops := formatRouteTarget(route)
-		if route.WebsocketHandler != nil {
-			ops += " websocket=" + formatHandler(*route.WebsocketHandler)
-		}
-		opsLog.Printf("route configured index=%d path=%q target=%s", i, strings.TrimSpace(route.Path), ops)
-	}
-
-	var activeRoutes atomic.Value
-	activeRoutes.Store(newRouteSet(routes))
-	defer closeRouteProxies(activeRoutes.Load().(routeSet).routes)
-
-	router := newRequestRouter(&activeRoutes, errLog, opts.HTTPSAddr)
-	handler := accessLogMiddleware(router, accessLog)
-
-	httpSrv := &http.Server{Addr: opts.HTTPAddr, Handler: handler}
-	httpSrv.SetKeepAlivesEnabled(true)
-
-	certs, err := newCertReloader(opts.TLSCertPath, opts.TLSKeyPath)
-	if err != nil {
-		return fmt.Errorf("tls setup error: %w", err)
-	}
-
-	httpsSrv := &http.Server{
-		Addr:    opts.HTTPSAddr,
-		Handler: handler,
-		TLSConfig: &tls.Config{
-			MinVersion:     tls.VersionTLS12,
-			GetCertificate: certs.GetCertificate,
-		},
-	}
-	httpsSrv.SetKeepAlivesEnabled(true)
-
-	opsLog.Printf("webd version=%s", app.VersionString())
-	opsLog.Printf("webd starting http=%s https=%s config=%s routes=%d", opts.HTTPAddr, opts.HTTPSAddr, opts.ConfigPath, len(routes))
-	opsLog.Printf("reload enabled: send SIGHUP to reload TLS cert/key and proxy config")
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGHUP)
-	defer signal.Stop(sigCh)
-	go func() {
-		for range sigCh {
-			cfgNow, cfgErr := LoadJSON(opts.ConfigPath)
-			if cfgErr != nil {
-				errLog.Printf("config reload failed: %v", cfgErr)
-			} else {
-				reloadedRoutes, routesErr := buildRouteProxies(cfgNow, errLog)
-				if routesErr != nil {
-					errLog.Printf("route reload failed: %v", routesErr)
-				} else {
-					oldRoutes := activeRoutes.Load().(routeSet)
-					activeRoutes.Store(newRouteSet(reloadedRoutes))
-					closeRouteProxies(oldRoutes.routes)
-					opsLog.Printf("proxy routes reloaded successfully: routes=%d", len(reloadedRoutes))
-				}
-			}
-
-			if reloadErr := certs.Reload(); reloadErr != nil {
-				errLog.Printf("tls reload failed: %v", reloadErr)
-				continue
-			}
-			opsLog.Printf("tls cert/key reloaded successfully")
-		}
-	}()
-
-	errCh := make(chan error, 2)
-	go func() {
-		opsLog.Printf("listening HTTP on %s", opts.HTTPAddr)
-		err := httpSrv.ListenAndServe()
-		if err != nil {
-			errLog.Printf("http server stopped addr=%s err=%v", opts.HTTPAddr, err)
-		} else {
-			opsLog.Printf("http server stopped addr=%s", opts.HTTPAddr)
-		}
-		errCh <- err
-	}()
-	go func() {
-		opsLog.Printf("listening HTTPS on %s", opts.HTTPSAddr)
-		tlsListener, listenErr := tls.Listen("tcp", opts.HTTPSAddr, httpsSrv.TLSConfig)
-		if listenErr != nil {
-			errLog.Printf("https listener setup failed addr=%s cert=%q key=%q err=%v", opts.HTTPSAddr, opts.TLSCertPath, opts.TLSKeyPath, listenErr)
-			errCh <- listenErr
-			return
-		}
-		err := httpsSrv.Serve(tlsListener)
-		if err != nil {
-			errLog.Printf("https server stopped addr=%s err=%v", opts.HTTPSAddr, err)
-		} else {
-			opsLog.Printf("https server stopped addr=%s", opts.HTTPSAddr)
-		}
-		errCh <- err
-	}()
-
-	return <-errCh
 }
 
 func closeRouteProxies(routes []routeProxy) {
@@ -363,8 +236,8 @@ func buildRouteProxies(cfg *Config, errLog *log.Logger) ([]routeProxy, error) {
 	return routes, nil
 }
 
-func newRouteSet(routes []routeProxy) routeSet {
-	return routeSet{routes: routes, matcher: buildRouteTrie(routes)}
+func newRouteSet(routes []routeProxy) *routeSet {
+	return &routeSet{routes: routes, matcher: buildRouteTrie(routes)}
 }
 
 func buildRouteTrie(routes []routeProxy) *routeTrieNode {
@@ -543,7 +416,7 @@ func normalizeIPv4Ranges(in []IPv4Range) []IPv4Range {
 	for i := 1; i < len(out); i++ {
 		cur := out[i]
 		last := &merged[len(merged)-1]
-		if cur.Start <= last.End+1 {
+		if uint64(cur.Start) <= uint64(last.End)+1 {
 			if cur.End > last.End {
 				last.End = cur.End
 			}
@@ -717,37 +590,65 @@ func configureLocationHeaderRewrite(proxy *httputil.ReverseProxy, matchRe *regex
 	}
 }
 
-func rewriteHTMLBaseHref(resp *http.Response, routePrefix, handlerBasePath string) error {
-	if resp == nil || resp.Body == nil {
-		return nil
-	}
-	contentType := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
-	if !strings.Contains(contentType, "text/html") && !strings.Contains(contentType, "application/xhtml+xml") {
-		return nil
-	}
-	contentEncoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	if contentEncoding != "" && contentEncoding != "identity" {
-		return nil
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	_ = resp.Body.Close()
+const maxHTMLRewriteBytes = 1 << 20
 
+type replayBody struct {
+	io.Reader
+	io.Closer
+}
+
+func rewriteHTMLBaseHref(resp *http.Response, routePrefix, handlerBasePath string) error {
+	if !canRewriteHTML(resp) {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTMLRewriteBytes+1))
+	if err != nil {
+		// ReverseProxy still owns the original body on ModifyResponse errors.
+		return fmt.Errorf("read html prefix: %w", err)
+	}
+	prefix := bytes.NewReader(body)
+	if len(body) > maxHTMLRewriteBytes {
+		resp.Body = &replayBody{Reader: io.MultiReader(prefix, resp.Body), Closer: resp.Body}
+		return nil
+	}
+
+	if err := resp.Body.Close(); err != nil {
+		resp.Body = http.NoBody // Prevent ReverseProxy from closing the original again.
+		return fmt.Errorf("close html body: %w", err)
+	}
 	baseHref := desiredFrontendBaseHref(routePrefix, handlerBasePath, resp.Request)
-	rewrittenBody, changed := injectOrReplaceBaseHref(body, baseHref)
+	rewrittenBody, changed := injectOrReplaceBaseHref(body, html.EscapeString(baseHref))
 	if !changed {
-		resp.Body = io.NopCloser(bytes.NewReader(body))
-		resp.ContentLength = int64(len(body))
-		resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+		resp.Body = io.NopCloser(prefix)
 		return nil
 	}
 
 	resp.Body = io.NopCloser(bytes.NewReader(rewrittenBody))
 	resp.ContentLength = int64(len(rewrittenBody))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(rewrittenBody)))
+	for _, field := range []string{
+		"Etag", "Last-Modified", "Accept-Ranges", "Content-Md5", "Digest", "Content-Digest", "Repr-Digest", "Trailer",
+	} {
+		resp.Header.Del(field)
+	}
+	resp.TransferEncoding = nil
+	resp.Trailer = nil
 	return nil
+}
+
+func canRewriteHTML(resp *http.Response) bool {
+	if resp == nil || resp.Body == nil || resp.Body == http.NoBody || resp.Uncompressed || resp.StatusCode != http.StatusOK ||
+		resp.ContentLength > maxHTMLRewriteBytes || resp.Header.Get("Content-Range") != "" ||
+		(resp.Request != nil && resp.Request.Method == http.MethodHead) {
+		return false
+	}
+	for _, encoding := range resp.Header.Values("Content-Encoding") {
+		if encoding = strings.TrimSpace(encoding); encoding != "" && !strings.EqualFold(encoding, "identity") {
+			return false
+		}
+	}
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	return err == nil && (mediaType == "text/html" || mediaType == "application/xhtml+xml")
 }
 
 func desiredFrontendBaseHref(routePrefix, handlerBasePath string, req *http.Request) string {
@@ -824,46 +725,46 @@ var (
 )
 
 func injectOrReplaceBaseHref(body []byte, href string) ([]byte, bool) {
-	doc := string(body)
 	baseTag := `<base href="` + href + `">`
 
-	headLoc := headTagRe.FindStringIndex(doc)
+	headLoc := headTagRe.FindIndex(body)
 	if headLoc == nil {
 		insert := `<head>` + baseTag + `</head>`
-		if htmlLoc := htmlTagRe.FindStringIndex(doc); htmlLoc != nil {
-			out := doc[:htmlLoc[1]] + insert + doc[htmlLoc[1]:]
-			return []byte(out), true
+		if htmlLoc := htmlTagRe.FindIndex(body); htmlLoc != nil {
+			return spliceHTML(body, htmlLoc[1], htmlLoc[1], insert), true
 		}
-		if bodyLoc := bodyTagRe.FindStringIndex(doc); bodyLoc != nil {
-			out := doc[:bodyLoc[0]] + insert + doc[bodyLoc[0]:]
-			return []byte(out), true
+		if bodyLoc := bodyTagRe.FindIndex(body); bodyLoc != nil {
+			return spliceHTML(body, bodyLoc[0], bodyLoc[0], insert), true
 		}
-		out := insert + doc
-		return []byte(out), true
+		return spliceHTML(body, 0, 0, insert), true
 	}
 
 	headStart := headLoc[1]
-	headRest := doc[headStart:]
-	headCloseRel := headCloseTagRe.FindStringIndex(headRest)
-	headEnd := len(doc)
+	headCloseRel := headCloseTagRe.FindIndex(body[headStart:])
+	headEnd := len(body)
 	if headCloseRel != nil {
 		headEnd = headStart + headCloseRel[0]
 	}
 
-	headInner := doc[headStart:headEnd]
-	baseLoc := baseTagRe.FindStringIndex(headInner)
+	baseLoc := baseTagRe.FindIndex(body[headStart:headEnd])
 	if baseLoc != nil {
-		orig := headInner[baseLoc[0]:baseLoc[1]]
+		start, end := headStart+baseLoc[0], headStart+baseLoc[1]
+		orig := string(body[start:end])
 		repl := replaceOrInsertHrefAttr(orig, href)
 		if repl == orig {
 			return body, false
 		}
-		out := doc[:headStart+baseLoc[0]] + repl + doc[headStart+baseLoc[1]:]
-		return []byte(out), true
+		return spliceHTML(body, start, end, repl), true
 	}
 
-	out := doc[:headStart] + baseTag + doc[headStart:]
-	return []byte(out), true
+	return spliceHTML(body, headStart, headStart, baseTag), true
+}
+
+func spliceHTML(body []byte, start, end int, replacement string) []byte {
+	out := make([]byte, 0, len(body)-(end-start)+len(replacement))
+	out = append(out, body[:start]...)
+	out = append(out, replacement...)
+	return append(out, body[end:]...)
 }
 
 func replaceOrInsertHrefAttr(baseTag, href string) string {
@@ -999,13 +900,17 @@ func remoteAddrHost(addr string) string {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
-	size   int
+	tunnels *tunnelSet
+	tunnel  *trackedTunnel
+	status  int
+	size    int
 }
 
 func (r *statusRecorder) WriteHeader(statusCode int) {
-	r.status = statusCode
 	r.ResponseWriter.WriteHeader(statusCode)
+	if r.status == 0 && (statusCode >= 200 || statusCode == http.StatusSwitchingProtocols) {
+		r.status = statusCode
+	}
 }
 
 func (r *statusRecorder) Write(b []byte) (int, error) {
@@ -1018,14 +923,47 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 }
 
 func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	h, ok := r.ResponseWriter.(http.Hijacker)
-	if !ok {
-		return nil, nil, fmt.Errorf("underlying ResponseWriter does not implement http.Hijacker")
+	conn, buf, err := http.NewResponseController(r.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, fmt.Errorf("hijack response: %w", err)
 	}
-	return h.Hijack()
+	if r.tunnels != nil {
+		tunnel, trackErr := r.tunnels.track(conn)
+		if trackErr != nil {
+			return nil, nil, fmt.Errorf("track upgraded connection: %w", trackErr)
+		}
+		r.tunnel = tunnel
+		conn = tunnel
+	}
+	if r.status == 0 {
+		r.status = http.StatusSwitchingProtocols
+	}
+	return conn, buf, nil
 }
 
-func accessLogMiddleware(next http.Handler, logger *log.Logger) http.Handler {
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func (r *statusRecorder) FlushError() error {
+	if err := http.NewResponseController(r.ResponseWriter).Flush(); err != nil {
+		return fmt.Errorf("flush response: %w", err)
+	}
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return nil
+}
+
+type flushStatusRecorder struct {
+	*statusRecorder
+}
+
+func (r flushStatusRecorder) Flush() {
+	_ = r.FlushError() // http.Flusher has no error return; ResponseController uses FlushError instead.
+}
+
+func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelSet) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		if isWebSocketUpgrade(r) {
@@ -1037,8 +975,17 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger) http.Handler {
 				r.UserAgent(),
 			))
 		}
-		rec := &statusRecorder{ResponseWriter: w}
-		next.ServeHTTP(rec, r)
+		rec := &statusRecorder{ResponseWriter: w, tunnels: tunnels}
+		defer func() {
+			if rec.tunnel != nil {
+				tunnels.release(rec.tunnel)
+			}
+		}()
+		var writer http.ResponseWriter = rec
+		if _, ok := w.(http.Flusher); ok {
+			writer = flushStatusRecorder{rec}
+		}
+		next.ServeHTTP(writer, r)
 		if rec.status == 0 {
 			rec.status = http.StatusOK
 		}

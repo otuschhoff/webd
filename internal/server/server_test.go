@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,7 +16,7 @@ import (
 func TestRequestRouterOnHTTPAndHTTPS(t *testing.T) {
 	t.Parallel()
 
-	var active atomic.Value
+	var active atomic.Pointer[routeSet]
 	active.Store(newRouteSet([]routeProxy{
 		{prefix: "/", redirectTarget: "/home"},
 		{prefix: "/", localHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -78,6 +79,23 @@ func TestNormalizeIPv4RangesOrdinaryOverlapAndAdjacency(t *testing.T) {
 	}
 }
 
+func TestNormalizeIPv4RangesAtMaximumEndpoint(t *testing.T) {
+	t.Parallel()
+
+	const maxIPv4 = ^uint32(0)
+	input := []IPv4Range{
+		{Start: maxIPv4 - 15, End: maxIPv4},
+		{Start: maxIPv4 - 11, End: maxIPv4 - 8},
+		{Start: maxIPv4, End: maxIPv4},
+		{Start: maxIPv4 - 21, End: maxIPv4 - 16},
+		{Start: maxIPv4 - 25, End: maxIPv4 - 23},
+	}
+	want := []IPv4Range{{Start: maxIPv4 - 25, End: maxIPv4 - 23}, {Start: maxIPv4 - 21, End: maxIPv4}}
+	if got := normalizeIPv4Ranges(input); !slices.Equal(got, want) {
+		t.Fatalf("normalized ranges = %v, want %v", got, want)
+	}
+}
+
 func TestRewriteHTMLBaseHrefBodyContract(t *testing.T) {
 	t.Parallel()
 
@@ -96,7 +114,7 @@ func TestRewriteHTMLBaseHrefBodyContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := &countingBody{Reader: strings.NewReader(input)}
-			resp := &http.Response{Header: make(http.Header), Body: body, ContentLength: int64(len(input))}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, ContentLength: int64(len(input))}
 			resp.Header.Set("Content-Type", tc.contentType)
 			resp.Header.Set("Content-Encoding", tc.encoding)
 			if err := rewriteHTMLBaseHref(resp, "/ui", "/backend"); err != nil {
@@ -119,10 +137,114 @@ func TestRewriteHTMLBaseHrefBodyContract(t *testing.T) {
 
 type countingBody struct {
 	io.Reader
-	closes int
+	closes   int
+	closeErr error
 }
 
 func (b *countingBody) Close() error {
 	b.closes++
-	return nil
+	return b.closeErr
+}
+
+func TestRewriteHTMLBoundsAndMetadata(t *testing.T) {
+	t.Parallel()
+
+	const start = `<html><head><base href="/ui/"></head>`
+	const end = `</html>`
+	limit := start + strings.Repeat("x", maxHTMLRewriteBytes-len(start)-len(end)) + end
+	for _, tc := range []struct {
+		name        string
+		body        string
+		length      int64
+		status      int
+		rangeHeader string
+		wantChange  bool
+		wantRead    int
+	}{
+		{name: "known oversized", body: limit + "y", length: int64(len(limit) + 1)},
+		{name: "unknown oversized", body: limit + "yz", length: -1, wantRead: len(limit) + 1},
+		{name: "exact limit unchanged", body: limit, length: -1, wantRead: len(limit)},
+		{name: "at limit rewritten", body: strings.Replace(limit, "/ui/", "/xx/", 1), length: -1, wantRead: len(limit), wantChange: true},
+		{name: "partial response", body: "<head>", length: -1, status: http.StatusPartialContent},
+		{name: "content range header", body: "<head>", length: -1, rangeHeader: "bytes 0-5/80"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := strings.NewReader(tc.body)
+			body := &countingBody{Reader: src}
+			resp := testHTMLResponse(body, tc.length)
+			if tc.status != 0 {
+				resp.StatusCode = tc.status
+			}
+			resp.Header.Set("Content-Range", tc.rangeHeader)
+			if err := rewriteHTMLBaseHref(resp, "/ui", "/backend"); err != nil {
+				t.Fatal(err)
+			}
+			if consumed := len(tc.body) - src.Len(); consumed != tc.wantRead {
+				t.Fatalf("read %d bytes before proxy copy, want %d", consumed, tc.wantRead)
+			}
+			got, readErr := io.ReadAll(resp.Body)
+			if err := errors.Join(readErr, resp.Body.Close()); err != nil || body.closes != 1 {
+				t.Fatalf("read/close error=%v, upstream closes=%d", err, body.closes)
+			}
+			if tc.wantChange {
+				if string(got) != limit || resp.ContentLength != int64(len(limit)) ||
+					resp.Header.Get("Content-Length") != strconv.Itoa(len(limit)) {
+					t.Fatal("rewrite did not preserve all bytes or update length")
+				}
+				if resp.Header.Get("Etag") != "" || resp.Header.Get("Content-Digest") != "" ||
+					resp.Header.Get("Accept-Ranges") != "" || len(resp.Trailer) != 0 || len(resp.TransferEncoding) != 0 {
+					t.Fatalf("rewrite left stale representation metadata: %v", resp.Header)
+				}
+			} else if string(got) != tc.body || resp.ContentLength != tc.length || resp.Header.Get("Etag") != `"upstream"` {
+				t.Fatal("unchanged response lost bytes or metadata")
+			}
+		})
+	}
+}
+
+func TestRewriteHTMLBodyFailureOwnership(t *testing.T) {
+	t.Parallel()
+
+	failure := errors.New("body failed")
+	for _, tc := range []struct {
+		name     string
+		readErr  error
+		closeErr error
+	}{
+		{name: "read error", readErr: failure},
+		{name: "close error", closeErr: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reader io.Reader = strings.NewReader("<head>")
+			if tc.readErr != nil {
+				reader = failingHTMLReader{tc.readErr}
+			}
+			body := &countingBody{Reader: reader, closeErr: tc.closeErr}
+			resp := testHTMLResponse(body, -1)
+			if err := rewriteHTMLBaseHref(resp, "/ui", "/backend"); !errors.Is(err, failure) {
+				t.Fatalf("rewrite error = %v, want %v", err, failure)
+			}
+			if err := resp.Body.Close(); err != nil || body.closes != 1 {
+				t.Fatalf("close error=%v, upstream closes=%d", err, body.closes)
+			}
+		})
+	}
+}
+
+type failingHTMLReader struct{ err error }
+
+func (r failingHTMLReader) Read([]byte) (int, error) { return 0, r.err }
+
+func testHTMLResponse(body io.ReadCloser, length int64) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK, Body: body, ContentLength: length,
+		Header: http.Header{
+			"Content-Type":   {"text/html"},
+			"Etag":           {`"upstream"`},
+			"Content-Digest": {"old"},
+			"Accept-Ranges":  {"bytes"},
+		},
+		Trailer:          http.Header{"Content-Digest": {"old"}},
+		TransferEncoding: []string{"chunked"},
+	}
 }
