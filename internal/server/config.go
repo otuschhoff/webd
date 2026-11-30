@@ -74,7 +74,7 @@ func LoadJSON(path string) (*Config, error) {
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, fmt.Errorf("parse runtime config %s as json: %w", path, err)
 	}
-	if err := app.ValidateRuntimeConfig(raw); err != nil {
+	if err := app.ValidateDecodedRuntimeConfig(raw); err != nil {
 		return nil, fmt.Errorf("validate runtime config %s against json schema: %w", path, err)
 	}
 

@@ -373,7 +373,21 @@ func ValidateRuntimeConfig(instance any) error {
 	if err != nil {
 		return fmt.Errorf("normalize runtime config for schema validation: %w", err)
 	}
-	if err := rs.Validate(normalized); err != nil {
+	return validateRuntimeInstance(rs, normalized)
+}
+
+// ValidateDecodedRuntimeConfig validates a value decoded by json.Unmarshal
+// into an empty interface without normalizing it a second time.
+func ValidateDecodedRuntimeConfig(instance any) error {
+	rs, err := runtimeResolved()
+	if err != nil {
+		return err
+	}
+	return validateRuntimeInstance(rs, instance)
+}
+
+func validateRuntimeInstance(rs *gjsonschema.Resolved, instance any) error {
+	if err := rs.Validate(instance); err != nil {
 		return fmt.Errorf("runtime config schema validation failed: %w", err)
 	}
 	return nil

@@ -312,6 +312,19 @@ func (b *countingBody) Close() error {
 	return b.closeErr
 }
 
+func TestProxyPoolFixedBufferSize(t *testing.T) {
+	t.Parallel()
+
+	var pool byteSlicePool
+	for _, size := range []int{proxyBufferSize - 1, 2 * proxyBufferSize, proxyBufferSize} {
+		pool.Put(make([]byte, size))
+		buf := pool.Get()
+		if len(buf) != proxyBufferSize || cap(buf) != proxyBufferSize {
+			t.Fatalf("after returning %d bytes, buffer len/cap = %d/%d", size, len(buf), cap(buf))
+		}
+	}
+}
+
 func TestRewriteHTMLBoundsAndMetadata(t *testing.T) {
 	t.Parallel()
 

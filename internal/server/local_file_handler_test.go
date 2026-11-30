@@ -109,6 +109,38 @@ func TestLocalFileHandlerDirectories(t *testing.T) {
 	}
 }
 
+func TestLocalFileHandlerListingOrder(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "Zulu"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Beta.txt", "alpha.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handler, err := newLocalFileHandler("/files", dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/files/", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("listing returned %d", w.Code)
+	}
+	body := w.Body.String()
+	last := -1
+	for _, href := range []string{`href="/files/Zulu/"`, `href="/files/alpha.txt"`, `href="/files/Beta.txt"`} {
+		idx := strings.Index(body, href)
+		if idx <= last {
+			t.Fatalf("missing or out-of-order listing link %s", href)
+		}
+		last = idx
+	}
+}
+
 func TestLocalFileHandlerIndexLinkPolicy(t *testing.T) {
 	t.Parallel()
 

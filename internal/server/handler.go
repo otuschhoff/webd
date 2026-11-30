@@ -385,14 +385,16 @@ func handleProxyForwardedHeaders(req *http.Request, forwardedPrefix string) {
 	port := handleRequestPort(req, proto)
 	host := req.Host
 
-	req.Header.Set("X-Real-IP", clientAddr)
-	req.Header.Set("X-Forwarded-Host", host)
-	req.Header.Set("X-Forwarded-Proto", proto)
-	req.Header.Set("X-Forwarded-Port", port)
+	// Each header owns its element and cannot append into its neighbor.
+	values := [6]string{clientAddr, host, proto, port, forwardedPrefix}
+	req.Header["X-Real-Ip"] = values[0:1:1]
+	req.Header["X-Forwarded-Host"] = values[1:2:2]
+	req.Header["X-Forwarded-Proto"] = values[2:3:3]
+	req.Header["X-Forwarded-Port"] = values[3:4:4]
 	if forwardedPrefix != "" {
-		req.Header.Set("X-Forwarded-Prefix", forwardedPrefix)
+		req.Header["X-Forwarded-Prefix"] = values[4:5:5]
 	} else {
-		req.Header.Del("X-Forwarded-Prefix")
+		delete(req.Header, "X-Forwarded-Prefix")
 	}
 
 	existing := strings.TrimSpace(req.Header.Get("Forwarded"))
@@ -408,7 +410,8 @@ func handleProxyForwardedHeaders(req *http.Request, forwardedPrefix string) {
 	appendQuotedHeaderValue(&b, host)
 	b.WriteString(";proto=")
 	b.WriteString(proto)
-	req.Header.Set("Forwarded", b.String())
+	values[5] = b.String()
+	req.Header["Forwarded"] = values[5:6:6]
 }
 
 func appendForwardedForValue(b *strings.Builder, ip string) {

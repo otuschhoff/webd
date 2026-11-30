@@ -44,11 +44,12 @@ func TestHandleProxyForwardedHeaders_OmitsPrefixForRootRoute(t *testing.T) {
 		Host:       "frontend.example.test",
 		RemoteAddr: "203.0.113.9:50123",
 	}
+	req.Header.Set("X-Forwarded-Prefix", "/stale")
 
 	handleProxyForwardedHeaders(req, "")
 
-	if got := req.Header.Get("X-Forwarded-Prefix"); got != "" {
-		t.Fatalf("X-Forwarded-Prefix = %q, want empty for root route", got)
+	if got := req.Header.Values("X-Forwarded-Prefix"); len(got) != 0 {
+		t.Fatalf("X-Forwarded-Prefix = %q, want absent for root route", got)
 	}
 }
 
@@ -64,6 +65,29 @@ func TestHandleProxyForwardedHeaders_AppendsForwardedHeader(t *testing.T) {
 
 	if got := req.Header.Get("Forwarded"); got != `for=198.51.100.20;proto=http, for="203.0.113.9";host="frontend.example.test";proto=http` {
 		t.Fatalf("Forwarded = %q, want appended value", got)
+	}
+}
+
+func TestHandleProxyForwardedHeaders_ValuesDoNotOverlap(t *testing.T) {
+	t.Parallel()
+
+	req := &http.Request{
+		Header:     make(http.Header),
+		Host:       `a"b\c.example`,
+		RemoteAddr: "192.0.2.3:1234",
+	}
+	req.Header.Add("X-Real-IP", "stale")
+	req.Header.Add("X-Real-IP", "also stale")
+	handleProxyForwardedHeaders(req, "/items")
+	if got := req.Header.Values("X-Real-IP"); len(got) != 1 || got[0] != "192.0.2.3" {
+		t.Fatalf("X-Real-IP = %q, want one replacement value", got)
+	}
+	req.Header.Add("X-Real-IP", "192.0.2.4")
+	if got := req.Header.Get("X-Forwarded-Host"); got != req.Host {
+		t.Fatalf("appending X-Real-IP changed X-Forwarded-Host to %q", got)
+	}
+	if got := req.Header.Get("Forwarded"); got != `for="192.0.2.3";host="a\"b\\c.example";proto=http` {
+		t.Fatalf("Forwarded = %q, want escaped host", got)
 	}
 }
 

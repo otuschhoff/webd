@@ -183,6 +183,94 @@ verification passed, `go mod tidy -diff` was empty, and `govulncheck ./...`
 reported no reachable findings in the scanned build. Heap optimization
 remains Phase 4 work.
 
+## Phase 4 verification
+
+Phase 4 measured the existing bounds from S3 and reduced allocation churn
+without changing HTTP, logging, routing, or config contracts. Measurements
+below are medians from ten alternating runs against `58ffd5c`, using the same
+benchmarks, Go 1.27.4, and Darwin/arm64 (Apple M1 Max).
+
+| Fixture | Time/op before → after | Bytes/op before → after | Allocations/op before → after |
+|---|---:|---:|---:|
+| Warm 32 KiB response pool | 29.91 → 8.74 ns | 24 → 0 B | 1 → 0 |
+| 64 KiB proxy copy | 109.2 → 107.1 µs | 7.861 → 7.822 KiB | 108 → 101 |
+| 4 KiB HTML rewrite | 62.46 → 64.07 µs | 22.97 → 22.93 KiB | 128 → 121 |
+| 1 MiB HTML rewrite | 1.524 → 1.491 ms | 3.161 → 3.142 MiB | 165 → 146 |
+| 2 MiB HTML, known length | 1.592 → 1.579 ms | 7.882 → 7.844 KiB | 108 → 101 |
+| 2 MiB HTML, unknown length | 2.434 → 2.440 ms | 2.149 → 2.149 MiB | 1,172 → 1,165 |
+| Forwarded headers, no existing `Forwarded` | 531.2 → 341.5 ns | 208 → 192 B | 8 → 2 |
+| Forwarded headers, existing `Forwarded` | 558.3 → 374.4 ns | 272 → 256 B | 10 → 4 |
+| Runtime JSON, 32 routes | 615.8 → 509.1 µs | 276.4 → 237.6 KiB | 7,638 → 6,707 |
+| Runtime JSON, 512 routes | 9.290 → 7.416 ms | 4.468 → 3.651 MiB | 120,000 → 105,600 |
+| Directory listing, 256 files | 939.2 → 747.2 µs | 256.0 → 196.7 KiB | 7,257 → 3,113 |
+
+None of the five full-proxy latency differences was statistically significant.
+The proxy copies share one fixed-size buffer pool with no slice-header boxing.
+Forwarding uses a single backing array, with each header's capacity clipped so
+an append cannot corrupt its neighbor. Existing values, escaping and root
+prefix removal are covered by regression tests. Access-log middleware stayed
+at five allocations/op; the access-line builder was not changed.
+
+Runtime schema validation reuses the already-decoded JSON instance. Typed CLI
+configuration still takes the normalization path, and the server still
+decodes and validates the typed config separately. Tests compare acceptance and
+error output for both schema paths. Listings compute the same lowercase sort
+key once per row; the directory-first ordering, link handling, and rendered
+names are unchanged.
+
+The four-worker unknown-length HTML profiles attributed roughly 97–98% of
+sampled allocation bytes to `io.ReadAll`. This path still allocates about
+2.17 MiB/op in the concurrent fixture; the existing regression test enforces
+that only a 1 MiB + 1 byte prefix is read before streaming the remainder.
+In these two runs, the largest heap observed at a GC was 16 MiB before and
+15 MiB after; the end-of-run sampled `inuse_space` was about 4.5 and 2.0 MiB.
+Those are process-wide fixture snapshots, not true peaks or evidence of
+lower production RSS or retention. The bounded HTML implementation was left
+alone rather than adding a second pool for large bodies.
+
+The isolated 512-route trie build allocated 67.65 KiB/op and 1,387
+allocations/op. This bounds the fixture's trie construction retention, not
+the total retained route set with transports. The trie was left unchanged:
+it is built on startup/reload, and its match path, IPv4 lookup and client-IP
+helpers still allocate zero. No proxy-trust or precedence changes were made.
+
+### Reproducing the measurements
+
+From the Phase 4 tree, copy the new benchmark file into a detached baseline
+worktree, build the same test binary in each tree, and alternate samples
+without concurrent builds or benchmarks. Use a fresh output directory.
+
+```sh
+m=$(mktemp -d)
+git worktree add --detach "$m/base" 58ffd5c
+cp internal/server/heap_bench_test.go "$m/base/internal/server/"
+(cd "$m/base" && go test -c ./internal/server -o "$m/old.test")
+go test -c ./internal/server -o "$m/new.test"
+bench='ProxyResponse|ProxyBufferRoundTrip|LoadRuntimeJSON|DirectoryListing|RouteTrie|ForwardedHeaders|AccessLogMiddleware|IPv4RangeContains|ClientIP'
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  for v in old new; do
+    "$m/$v.test" -test.run '^$' -test.bench "$bench" -test.benchmem \
+      -test.benchtime=100ms -test.cpu=1 >> "$m/$v.txt"
+  done
+done
+benchstat "$m/old.txt" "$m/new.txt"
+for v in old new; do
+  GODEBUG=gctrace=1 "$m/$v.test" -test.run '^$' \
+    -test.bench '^BenchmarkConcurrentOversizedHTML$' -test.benchmem \
+    -test.cpu=4 -test.benchtime=600ms -test.memprofile="$m/$v.mem" \
+    2> "$m/$v.gc"
+  go tool pprof -top -alloc_space "$m/$v.mem"
+  go tool pprof -top -alloc_objects "$m/$v.mem"
+  go tool pprof -top -inuse_space "$m/$v.mem"
+done
+```
+
+Final checks: native build, vet, three shuffled race-suite runs and a
+four-worker benchmark race smoke test; Linux/arm64 Go 1.25.4 build, vet and
+shuffled tests both without cgo and with cgo, libacl and the race detector.
+Pinned Darwin `golangci-lint` reported zero changed-line findings and 198
+full-tree findings.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

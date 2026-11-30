@@ -29,11 +29,12 @@ type localFileHandler struct {
 }
 
 type localDirEntry struct {
-	Name    string
-	Href    string
-	Type    string
-	Size    string
-	ModTime string
+	sortName string
+	Name     string
+	Href     string
+	Type     string
+	Size     string
+	ModTime  string
 }
 
 func newLocalFileHandler(routePrefix, basePath string, browse bool) (http.Handler, error) {
@@ -240,11 +241,12 @@ func serveDirectoryListing(w http.ResponseWriter, r *http.Request, root *os.Root
 		}
 
 		rows = append(rows, localDirEntry{
-			Name:    displayName,
-			Href:    baseURLPath + hrefName,
-			Type:    entryType,
-			Size:    size,
-			ModTime: info.ModTime().UTC().Format(time.RFC3339),
+			sortName: strings.ToLower(displayName),
+			Name:     displayName,
+			Href:     baseURLPath + hrefName,
+			Type:     entryType,
+			Size:     size,
+			ModTime:  info.ModTime().UTC().Format(time.RFC3339),
 		})
 	}
 
@@ -252,7 +254,7 @@ func serveDirectoryListing(w http.ResponseWriter, r *http.Request, root *os.Root
 		if rows[i].Type != rows[j].Type {
 			return rows[i].Type == "dir"
 		}
-		return strings.ToLower(rows[i].Name) < strings.ToLower(rows[j].Name)
+		return rows[i].sortName < rows[j].sortName
 	})
 
 	component := renderDirectoryListingComponent(r.URL.Path, rows)

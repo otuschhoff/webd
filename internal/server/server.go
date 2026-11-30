@@ -51,6 +51,8 @@ const (
 
 var reverseProxyBufferPool = &byteSlicePool{pool: sync.Pool{}}
 
+const proxyBufferSize = 32 * 1024
+
 type byteSlicePool struct {
 	pool sync.Pool
 }
@@ -61,17 +63,18 @@ type errorLogLimiter struct {
 }
 
 func (p *byteSlicePool) Get() []byte {
-	if buf, ok := p.pool.Get().([]byte); ok && len(buf) == 32*1024 {
-		return buf
+	if buf, ok := p.pool.Get().(*[proxyBufferSize]byte); ok {
+		return buf[:]
 	}
-	return make([]byte, 32*1024)
+	return make([]byte, proxyBufferSize)
 }
 
 func (p *byteSlicePool) Put(b []byte) {
-	if cap(b) < 32*1024 {
+	if cap(b) != proxyBufferSize {
 		return
 	}
-	p.pool.Put(b[:32*1024])
+	// Boxing the slice header allocates; a pointer to the same array does not.
+	p.pool.Put((*[proxyBufferSize]byte)(b[:proxyBufferSize]))
 }
 
 func (l *errorLogLimiter) shouldLog(now time.Time) (bool, uint64) {
