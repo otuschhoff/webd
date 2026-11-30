@@ -44,21 +44,23 @@ func TestValidateRuntimeRoute(t *testing.T) {
 			want: `rewrite_location cannot be used with redirect for path "/"`,
 		},
 		{
-			name: "redirect skips handler and host rewrite validation",
+			name: "paired redirect does not skip primary handler validation",
 			route: Route{
 				Redirect:         "new",
 				Handler:          &Handler{Protocol: "bad"},
 				WebsocketHandler: &Handler{Protocol: "bad"},
 				RewriteHost:      "not/a/host",
 			},
+			want: `invalid handler protocol for path "/": "bad"`,
 		},
 		{
-			name: "file handler skips websocket and host rewrite validation",
+			name: "file handler rejects ignored websocket configuration",
 			route: Route{
 				Handler:          &Handler{Protocol: "file", Path: "/srv/site"},
 				WebsocketHandler: &Handler{Protocol: "bad"},
 				RewriteHost:      "not/a/host",
 			},
+			want: `websocket_handler is not supported for file handlers for path "/"`,
 		},
 		{
 			name:  "primary path check precedes addresses",

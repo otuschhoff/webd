@@ -16,6 +16,8 @@ func TestDecodedRuntimeSchemaParity(t *testing.T) {
 	}{
 		{name: "empty routes", input: `{"routes":[]}`},
 		{name: "valid handler", input: validRoute, valid: true},
+		{name: "paired handler and redirect", input: strings.Replace(validRoute, `"handler":`, `"redirect":"/home","handler":`, 1), valid: true},
+		{name: "redirect with handler-only rewrite", input: `{"routes":[{"path":"/","redirect":"/home","rewrite_base_href":false}]}`},
 		{name: "integral exponent", input: strings.Replace(validRoute, "8080", "8.08e3", 1), valid: true},
 		{name: "unknown property", input: `{"extra":true,` + validRoute[1:]},
 		{name: "null routes", input: `{"routes":null}`},

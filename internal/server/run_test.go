@@ -206,6 +206,13 @@ func TestReloadRoutesPublishesOnlyValidSnapshots(t *testing.T) {
 		{name: "invalid config", config: `{`},
 		{name: "valid redirect", config: `{"routes":[{"path":"/old","redirect":"https://example.test/"}]}`, valid: true},
 		{name: "failed reload retains redirect", config: `{`},
+		{name: "duplicate redirect retains active routes", config: `{"routes":[
+			{"path":"/old","redirect":"/one"},{"path":"/old/","redirect":"/two"}
+		]}`},
+		{name: "duplicate handler retains active routes", config: `{"routes":[
+			{"path":"","handler":{"protocol":"file","path":"/one"}},
+			{"path":"///","handler":{"protocol":"file","path":"/two"}}
+		]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := active.Load()

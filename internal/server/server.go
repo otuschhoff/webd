@@ -39,8 +39,8 @@ type routeSet struct {
 }
 
 type routeTrieNode struct {
-	route    *routeProxy
-	fallback *routeProxy
+	redirect *routeProxy
+	handler  *routeProxy
 	children map[byte]*routeTrieNode
 }
 
@@ -283,17 +283,10 @@ func buildRouteTrie(routes []routeProxy) *routeTrieNode {
 			node = next
 		}
 		route := &routes[i]
-		if node.route == nil {
-			node.route = route
-		} else if node.route.redirectTarget != "" && route.redirectTarget == "" {
-			node.fallback = route
-		} else if node.route.redirectTarget == "" && route.redirectTarget != "" {
-			node.route = route
-			if node.fallback == nil {
-				node.fallback = route
-			}
+		if route.redirectTarget != "" {
+			node.redirect = route
 		} else {
-			node.route = route
+			node.handler = route
 		}
 	}
 	return root
@@ -304,7 +297,7 @@ func (t *routeTrieNode) match(path string) *routeProxy {
 		return nil
 	}
 
-	normalizedPath := normalizeMatchPath(path)
+	normalizedPath := normalizeRoutePrefix(path)
 	node := t
 	matched := (*routeProxy)(nil)
 	for i := 0; i < len(normalizedPath); i++ {
@@ -313,34 +306,22 @@ func (t *routeTrieNode) match(path string) *routeProxy {
 			break
 		}
 		node = next
-		if node.route != nil {
-			candidate := node.route
-			if candidate.redirectTarget != "" && normalizedPath != "/" && node.fallback != nil {
-				candidate = node.fallback
-			}
-			if candidate != nil {
-				matched = candidate
-			}
+		if node.handler == nil && node.redirect == nil {
+			continue
+		}
+		exact := i+1 == len(normalizedPath)
+		if exact || i == 0 || normalizedPath[i+1] == '/' {
+			matched = node.target(exact)
 		}
 	}
 	return matched
 }
 
-func normalizeMatchPath(path string) string {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
-		return "/"
+func (t *routeTrieNode) target(exact bool) *routeProxy {
+	if t.redirect != nil && (exact || t.handler == nil) {
+		return t.redirect
 	}
-	if !strings.HasPrefix(trimmed, "/") {
-		trimmed = "/" + trimmed
-	}
-	if trimmed != "/" {
-		trimmed = strings.TrimRight(trimmed, "/")
-		if trimmed == "" {
-			return "/"
-		}
-	}
-	return trimmed
+	return t.handler
 }
 
 func getOrCreateRouteTransport(cache map[string]http.RoundTripper, handler Handler, forceAttemptHTTP2 bool) (http.RoundTripper, error) {
@@ -739,6 +720,9 @@ func normalizeRoutePrefix(routePrefix string) string {
 	}
 	if p != "/" {
 		p = strings.TrimRight(p, "/")
+	}
+	if p == "" {
+		return "/"
 	}
 	return p
 }

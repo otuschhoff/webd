@@ -41,7 +41,7 @@ func TestSourceToRuntime(t *testing.T) {
 	t.Run("dual targets emit separate redirect-first routes", func(t *testing.T) {
 		t.Parallel()
 		cfg := loadRuntimeFixture(t, "testdata/dual_target.yaml")
-		wantPaths := []string{"/", "/", "/legacy/", "/legacy/", "/legacy"}
+		wantPaths := []string{"/", "/", "/legacy/", "/legacy/", "/alternate"}
 		if len(cfg.Routes) != len(wantPaths) {
 			t.Fatalf("runtime routes = %+v, want five routes", cfg.Routes)
 		}
@@ -70,6 +70,9 @@ func TestSourceToRuntime(t *testing.T) {
 		assertFixtureHandler(t, cfg.Routes[4].Handler, "http", 8082, "/alternate")
 		if cfg.Routes[3].WebsocketHandler != nil {
 			t.Error("legacy route derived a WebSocket handler despite websocket: false")
+		}
+		if cfg.Routes[2].RewriteBaseHref != nil || cfg.Routes[3].RewriteBaseHref == nil || *cfg.Routes[3].RewriteBaseHref {
+			t.Error("rewrite_base_href: false should apply only to the paired handler")
 		}
 		wantRanges := []server.IPv4Range{{Start: 0xc0000200, End: 0xc00002ff}} // 192.0.2.0/24
 		for _, i := range []int{2, 3} {
@@ -139,14 +142,14 @@ func TestValidateSourceRoute(t *testing.T) {
 			want: `trusted_ca.cert_path is required for path "/old"`,
 		},
 		{
-			name: "base rewrite precedes location rewrite on dual target",
+			name: "paired redirect does not skip handler rewrite validation",
 			route: Route{
 				Handler:         "http://example.test",
 				Redirect:        "/new",
 				RewriteBaseHref: &disabledRewrite,
 				RewriteLocation: &RewriteLocation{},
 			},
-			want: `rewrite_base_href cannot be used with redirect for path "/"`,
+			want: `rewrite_location.match is required for path "/"`,
 		},
 		{
 			name: "dual target with websocket and IPv4 list",
@@ -174,6 +177,36 @@ func TestValidateSourceRoute(t *testing.T) {
 			}
 			if err == nil || err.Error() != want {
 				t.Errorf("Validate() = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsDuplicateNormalizedRouteTargets(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{name: "overlapping glob handlers", source: `routes:
+  - path: /{app,api}
+    handler: http://127.0.0.1
+  - path: /app/
+    handler: http://127.0.0.2
+`, want: `route 3: duplicate handler for path "/app"`},
+		{name: "root redirects", source: `routes:
+  - path: ""
+    redirect: /one
+  - path: "///"
+    redirect: /two
+`, want: `route 2: duplicate redirect for path "/"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(cliTestDir(t), "routes.yaml")
+			writeCLITestFile(t, path, tc.source)
+			if _, err := Load(path); err == nil || err.Error() != tc.want {
+				t.Fatalf("Load() error = %v, want %q", err, tc.want)
 			}
 		})
 	}

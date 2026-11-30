@@ -98,8 +98,7 @@ type Route struct {
 	Path string `yaml:"path" json:"path"`
 	// Handler is the absolute HTTP/HTTPS/WS/WSS/file handler URL.
 	Handler string `yaml:"handler,omitempty" json:"handler,omitempty"`
-	// Redirect is an absolute URL for HTTP 301 redirects when this route matches.
-	// Exactly one of Handler or Redirect must be set.
+	// Redirect is the target of an HTTP 301. It can be paired with Handler.
 	Redirect string `yaml:"redirect,omitempty" json:"redirect,omitempty"`
 	// AllowedIPv4 optionally restricts this route to specific IPv4 addresses, ranges, and/or CIDRs.
 	AllowedIPv4 []string `yaml:"allowed_ipv4,omitempty" json:"allowed_ipv4,omitempty"`
@@ -622,9 +621,14 @@ func Validate(cfg *Config) error {
 		return fmt.Errorf("config must contain at least one route")
 	}
 
+	var targets server.RouteTargets
 	for i := range cfg.Routes {
-		if err := validateRoute(&cfg.Routes[i]); err != nil {
+		r := &cfg.Routes[i]
+		if err := validateRoute(r); err != nil {
 			return err
+		}
+		if err := targets.Add(r.Path, strings.TrimSpace(r.Handler) != "", strings.TrimSpace(r.Redirect) != ""); err != nil {
+			return fmt.Errorf("route %d: %w", i+1, err)
 		}
 	}
 	return nil
@@ -661,7 +665,8 @@ func validateRoute(r *Route) error {
 		return err
 	}
 
-	if err := validateRouteTLS(r, prefix, scheme, hasRedirect); err != nil {
+	redirectOnly := !hasHandler
+	if err := validateRouteTLS(r, prefix, scheme, redirectOnly); err != nil {
 		return err
 	}
 	if r.Browse && scheme != "file" {
@@ -670,10 +675,10 @@ func validateRoute(r *Route) error {
 	if r.AbortiveClose && scheme == "file" {
 		return fmt.Errorf("abortive_close is not supported for file handlers for path %q", prefix)
 	}
-	if err := validateRouteRewrites(r, prefix, scheme, hasRedirect); err != nil {
+	if err := validateRouteRewrites(r, prefix, scheme, redirectOnly); err != nil {
 		return err
 	}
-	return validateRouteWebsocket(r.Websocket, prefix, hasHandler)
+	return validateRouteWebsocket(r.Websocket, prefix, scheme)
 }
 
 func validateHandlerURL(prefix, raw, trimmed string) (string, error) {
@@ -714,7 +719,7 @@ func validateRouteRedirect(r *Route, prefix, trimmed string) error {
 	if !hasOrigin && !isRelative {
 		return fmt.Errorf("invalid redirect for path %q: %q", prefix, r.Redirect)
 	}
-	if r.AbortiveClose {
+	if r.AbortiveClose && strings.TrimSpace(r.Handler) == "" {
 		return fmt.Errorf("abortive_close cannot be used with redirect for path %q", prefix)
 	}
 	return nil
@@ -780,7 +785,10 @@ func validateRouteRewrites(r *Route, prefix, scheme string, hasRedirect bool) er
 	if rewriteHost == "" {
 		return nil
 	}
-	if !hasRedirect && scheme == "file" {
+	if hasRedirect {
+		return fmt.Errorf("rewrite_host requires handler for path %q", prefix)
+	}
+	if scheme == "file" {
 		return fmt.Errorf("rewrite_host is not supported for file handlers for path %q", prefix)
 	}
 	if strings.Contains(rewriteHost, "/") || strings.Contains(rewriteHost, "\\") {
@@ -812,12 +820,15 @@ func validateRewriteLocation(rewrite *RewriteLocation, prefix, scheme string, ha
 	return nil
 }
 
-func validateRouteWebsocket(ws *WebsocketValue, prefix string, hasHandler bool) error {
+func validateRouteWebsocket(ws *WebsocketValue, prefix, scheme string) error {
 	if ws == nil || ws.disabled || ws.url == "" {
 		return nil
 	}
-	if !hasHandler {
+	if scheme == "" {
 		return fmt.Errorf("websocket requires handler for path %q", prefix)
+	}
+	if scheme == "file" {
+		return fmt.Errorf("websocket is not supported for file handlers for path %q", prefix)
 	}
 	wu, err := url.Parse(ws.url)
 	if err != nil || wu.Scheme == "" {

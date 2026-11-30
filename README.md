@@ -128,9 +128,10 @@ Rules:
 - `path` must begin with `/` (empty is treated as `/`).
 - `path` supports finite shell-style expansion with bracket classes and brace lists (for example `/proj[23]/{admin,design}`).
 - A globbed `path` is expanded by `webctl reload` into multiple concrete route entries before runtime JSON generation.
-- Each route must set exactly one of `handler` or `redirect`.
+- Each route must set `handler`, `redirect`, or both. A normalized path can have at most one handler and one redirect, either in one entry or in two entries in any order. Duplicate targets of the same kind are rejected, including after glob expansion.
 - `handler` must resolve to a valid absolute URL (template placeholders are expanded first).
-- `redirect` must be a valid absolute URL and returns `301 Moved Permanently`.
+- `redirect` accepts a relative path or an absolute URL and returns `301 Moved Permanently`. A redirect without a paired handler applies to the path and its descendants. When paired with a handler, only the exact path redirects (ignoring trailing `/`); descendants use the handler unless a more specific route matches. For a pair at `/`, only `/` redirects.
+- Options such as `browse`, `websocket`, and rewrite settings apply only to the handler. `allowed_ipv4` applies to both targets when they share an entry; separate entries can specify separate allow-lists.
 - Non-ACME HTTP requests are permanently redirected (`301`) to the equivalent `https://` URL.
 - ACME challenge requests under `/.well-known/acme-challenge/` are served over HTTP without redirect.
 - Supported handler schemes are `http`, `https`, `ws`, `wss`, and `file`.
@@ -148,11 +149,11 @@ Rules:
 - `insecure: true` does not disable TLS verification; `webd` still checks hostname, certificate validity period, and exact leaf-cert match.
 - `abortive_close` is optional and supported only for proxy handlers (`http`, `https`, `ws`, `wss`).
 - If `abortive_close: true` is set, backend sockets for the route use abortive close (RST) instead of graceful FIN when closed.
-- `abortive_close` cannot be used with `redirect` or `file://` handlers.
+- `abortive_close` cannot be used on redirect-only entries or with `file://` handlers.
 - For self-signed certificates, `webctl reload` accepts single-cert bundles; multi-certificate bundles must be ordered (leaf, intermediates, root) per X.509 chain standards.
 - When verifying a loopback IP backend (127.0.0.1 or ::1) with TLS, if hostname verification fails, `webd` retries against `localhost`, allowing local backends with `localhost`-signed certificates to function.
 - `insecure` cannot be used with `trusted_ca`.
-- `trusted_ca` cannot be used with `redirect` routes.
+- `trusted_ca` cannot be used on redirect-only entries.
 - `trusted_ca.name` may contain only letters, digits, `.`, `_`, and `-`.
 - `trusted_ca.cert_path` must point to a PEM CA bundle that `webctl reload` can read.
 - `rewrite_location` is optional and supported only for proxy handlers (http, https, ws, wss).
@@ -163,7 +164,7 @@ Rules:
 - When `rewrite_base_href: true` (default), `webd` injects or updates the HTML `<base href>` tag in the response document `<head>` to match the frontend route path plus handler subpath, ensuring relative links work correctly in proxied content.
 - Set `rewrite_base_href: false` to disable automatic base href rewriting for a specific route.
 - Rewriting applies only to full, unencoded HTML responses up to 1 MiB. Larger bodies stream unchanged. When the length is unknown, `webd` reads at most 1 MiB plus one byte before deciding whether to rewrite or stream.
-- Most specific `path` wins (longest prefix match).
+- The longest matching path wins at a segment boundary: `/api` matches `/api` and `/api/items`, but not `/apiculture`. Empty and slash-only route paths mean `/`; trailing slashes are ignored when matching and checking duplicates.
 
 YAML templates (resolved by `webctl reload` before writing runtime JSON):
 

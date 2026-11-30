@@ -271,6 +271,39 @@ shuffled tests both without cgo and with cgo, libacl and the race detector.
 Pinned Darwin `golangci-lint` reported zero changed-line findings and 198
 full-tree findings.
 
+## S7 verification: route precedence follow-up
+
+The approved precedence rules are implemented for both YAML and runtime
+JSON. One redirect and one handler may share a normalized path, whether
+declared together or separately. A paired redirect matches only the exact
+normalized path, including `/`; descendants use the handler unless a more
+specific route matches. Redirect-only routes still match descendants.
+Non-root routes match at a path-segment boundary. The allow-list of the
+selected target is enforced against the connection peer; denial does not
+cause fallback.
+
+Both config loaders reject duplicate targets of the same kind at a
+normalized path. The source loader checks after glob expansion and template
+resolution. Runtime validation checks a paired handler instead of skipping
+it, and source conversion keeps handler-only options off the generated
+redirect entry. Tests cover reversed declaration order, root aliases,
+trailing slashes, siblings, nested routes, schema validation, YAML-to-JSON
+round trips, and retention of active routes on a rejected reload.
+
+Before upgrading, resolve duplicate targets such as `/api` and `/api/`
+and replace intentional byte-prefix matches with explicit route paths.
+Keep the previous binary and matching config together for rollback. An
+invalid config reload does not replace the active route set.
+
+Build, vet, and shuffled race tests passed on Darwin/arm64 Go 1.27.4.
+Linux/arm64 Go 1.25.4 passed build, vet, and shuffled tests without cgo,
+and with cgo, libacl, and the race detector.
+Pinned Darwin lint reported zero changed-line findings and 196 full-tree
+findings. Ten alternating samples against `0c300e2` on Darwin/arm64
+Go 1.27.4 kept the trie benchmark at zero allocations/op; median time was
+369.6 ns before and 358.6 ns after (`p=0.001`). S8 still requires separate
+approval; no TLS or forwarded-header trust policy was changed.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

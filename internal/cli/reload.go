@@ -372,9 +372,7 @@ func buildRuntimeConfig(cfg *Config, uid, gid int, stagedCAs map[string]*stagedT
 			resolved.Routes = append(resolved.Routes, server.Route{
 				Path:              route.Path,
 				AllowedIPv4Ranges: allowedIPv4Ranges,
-				Browse:            route.Browse,
 				Redirect:          strings.TrimSpace(route.Redirect),
-				RewriteBaseHref:   rewriteBaseHref,
 			})
 		}
 

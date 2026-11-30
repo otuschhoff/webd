@@ -59,7 +59,8 @@ const sourceConfigSchemaJSON = `{
           },
           "redirect": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "301 target. With a handler on the same normalized path, only the exact path redirects."
           },
           "allowed_ipv4": {
             "type": "array",
@@ -173,7 +174,8 @@ const runtimeConfigSchemaJSON = `{
           },
           "redirect": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "description": "301 target. With a handler on the same normalized path, only the exact path redirects."
           },
           "websocket_handler": {
             "type": "object",
@@ -325,6 +327,12 @@ const runtimeConfigSchemaJSON = `{
               }
             ]
           }
+        },
+        "dependentRequired": {
+          "websocket_handler": ["handler"],
+          "rewrite_location": ["handler"],
+          "rewrite_base_href": ["handler"],
+          "rewrite_host": ["handler"]
         },
         "anyOf": [
           {

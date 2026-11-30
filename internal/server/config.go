@@ -97,11 +97,40 @@ func Validate(cfg *Config) error {
 		return nil
 	}
 
+	var targets RouteTargets
 	for i := range cfg.Routes {
-		if err := validateRoute(&cfg.Routes[i]); err != nil {
+		r := &cfg.Routes[i]
+		if err := validateRoute(r); err != nil {
+			return err
+		}
+		if err := targets.Add(r.Path, r.Handler != nil, strings.TrimSpace(r.Redirect) != ""); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// RouteTargets tracks a single handler and redirect per normalized route path.
+type RouteTargets struct {
+	paths map[string]struct{ handler, redirect bool }
+}
+
+// Add rejects a second target of the same kind at a path.
+func (t *RouteTargets) Add(path string, handler, redirect bool) error {
+	prefix := normalizeRoutePrefix(path)
+	seen := t.paths[prefix]
+	if handler && seen.handler {
+		return fmt.Errorf("duplicate handler for path %q", prefix)
+	}
+	if redirect && seen.redirect {
+		return fmt.Errorf("duplicate redirect for path %q", prefix)
+	}
+	if t.paths == nil {
+		t.paths = make(map[string]struct{ handler, redirect bool })
+	}
+	seen.handler = seen.handler || handler
+	seen.redirect = seen.redirect || redirect
+	t.paths[prefix] = seen
 	return nil
 }
 
@@ -131,8 +160,7 @@ func validateRoute(r *Route) error {
 		}
 	}
 
-	if hasRedirect {
-		// A redirect takes precedence over any runtime handler.
+	if r.Handler == nil {
 		return validateRedirectOptions(r, prefix)
 	}
 
@@ -167,6 +195,12 @@ func validateRedirectURL(prefix, raw, trimmed string) error {
 }
 
 func validateRedirectOptions(r *Route, prefix string) error {
+	if r.WebsocketHandler != nil {
+		return fmt.Errorf("websocket_handler requires handler for path %q", prefix)
+	}
+	if strings.TrimSpace(r.RewriteHost) != "" {
+		return fmt.Errorf("rewrite_host requires handler for path %q", prefix)
+	}
 	if r.Browse {
 		return fmt.Errorf("browse cannot be used with redirect for path %q", prefix)
 	}
@@ -181,6 +215,12 @@ func validateRedirectOptions(r *Route, prefix string) error {
 
 func validateFileHandler(r *Route, prefix string) error {
 	handler := r.Handler
+	if r.WebsocketHandler != nil {
+		return fmt.Errorf("websocket_handler is not supported for file handlers for path %q", prefix)
+	}
+	if strings.TrimSpace(r.RewriteHost) != "" {
+		return fmt.Errorf("rewrite_host is not supported for file handlers for path %q", prefix)
+	}
 	if strings.TrimSpace(handler.Path) == "" || !filepath.IsAbs(handler.Path) {
 		return fmt.Errorf("file handler path must be absolute for path %q: %q", prefix, handler.Path)
 	}
