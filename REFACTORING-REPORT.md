@@ -163,6 +163,26 @@ against `acb0771` and 217 diagnostics in the full report. Live systemd
 activation and live ACME issuance were not exercised. S7 and S8 remain
 outside this phase pending policy approval.
 
+## Phase 3 verification
+
+| Work | Implemented behavior and regression coverage |
+|---|---|
+| M1: validation | Source and runtime validation now have separate route and handler helpers. Characterization tests preserve first-error ordering and messages, redirect compatibility, IPv4 checks, and source-to-runtime output. The schemas and accepted formats did not change. |
+| M1: ACME | Separate renewal planning from service orchestration, issuance, and publication. Local tests cover resolved defaults, operation ordering, service cleanup, and a failed certificate/key installation. No live ACME issuance was run. |
+| M1: proxy construction | Separate route assembly and transport construction by responsibility. Tests cover route output, transport reuse and cleanup, upstream trust modes, and the absence of a TLS client session cache. Route precedence, proxy trust, and TLS policy are unchanged; S7 and S8 remain separate decisions. |
+| M3: errors | Preserve syslog dial and close causes. Fall back to stderr if daemon startup diagnostics cannot reach syslog, and report reload failures once while preserving exit behavior for partial signal success. Test with local writers and fake signal delivery. |
+| Lint and module metadata | Reduce complexity in the touched paths without changing lint policy. Document the existing no-session-cache invariant locally at the relocated TLS pin callback. `go mod tidy` marks `templ` direct without changing versions, checksums, or the Go floor. |
+
+On Darwin/arm64 with Go 1.27.4, `go build ./...`, `go vet ./...`, and
+`go test -race -shuffle=on -count=3 ./...` passed. On disposable
+Linux/arm64 with Go 1.25.4, `go test -race -shuffle=on -tags=integration ./...`
+passed with libacl and systemd fixtures, and `CGO_ENABLED=0 go test -shuffle=on
+./...` passed. The pinned Darwin non-cgo lint gate reported zero findings on
+changed lines against `38b94b7` and 199 findings in the full scan. Module
+verification passed, `go mod tidy -diff` was empty, and `govulncheck ./...`
+reported no reachable findings in the scanned build. Heap optimization
+remains Phase 4 work.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.
