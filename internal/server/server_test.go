@@ -342,7 +342,9 @@ func TestRewriteHTMLBoundsAndMetadata(t *testing.T) {
 	}{
 		{name: "known oversized", body: limit + "y", length: int64(len(limit) + 1)},
 		{name: "unknown oversized", body: limit + "yz", length: -1, wantRead: len(limit) + 1},
+		{name: "understated oversized", body: limit + "yz", length: 64, wantRead: len(limit) + 1},
 		{name: "exact limit unchanged", body: limit, length: -1, wantRead: len(limit)},
+		{name: "exact known limit unchanged", body: limit, length: int64(len(limit)), wantRead: len(limit)},
 		{name: "at limit rewritten", body: strings.Replace(limit, "/ui/", "/xx/", 1), length: -1, wantRead: len(limit), wantChange: true},
 		{name: "partial response", body: "<head>", length: -1, status: http.StatusPartialContent},
 		{name: "content range header", body: "<head>", length: -1, rangeHeader: "bytes 0-5/80"},
@@ -388,18 +390,25 @@ func TestRewriteHTMLBodyFailureOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		readErr  error
+		data     string
+		length   int64
 		closeErr error
 	}{
-		{name: "read error", readErr: failure},
-		{name: "close error", closeErr: failure},
+		{name: "unknown length read error", length: -1, readErr: failure},
+		{name: "declared body with read error", length: 6, readErr: failure, data: "<head>"},
+		{
+			name: "sentinel byte with read error", length: maxHTMLRewriteBytes, readErr: failure,
+			data: strings.Repeat("x", maxHTMLRewriteBytes+1),
+		},
+		{name: "close error", length: 6, closeErr: failure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reader io.Reader = strings.NewReader("<head>")
 			if tc.readErr != nil {
-				reader = failingHTMLReader{tc.readErr}
+				reader = &failingHTMLReader{data: strings.NewReader(tc.data), err: tc.readErr}
 			}
 			body := &countingBody{Reader: reader, closeErr: tc.closeErr}
-			resp := testHTMLResponse(body, -1)
+			resp := testHTMLResponse(body, tc.length)
 			if err := rewriteHTMLBaseHref(resp, "/ui", "/backend"); !errors.Is(err, failure) {
 				t.Fatalf("rewrite error = %v, want %v", err, failure)
 			}
@@ -410,9 +419,18 @@ func TestRewriteHTMLBodyFailureOwnership(t *testing.T) {
 	}
 }
 
-type failingHTMLReader struct{ err error }
+type failingHTMLReader struct {
+	data *strings.Reader
+	err  error
+}
 
-func (r failingHTMLReader) Read([]byte) (int, error) { return 0, r.err }
+func (r *failingHTMLReader) Read(p []byte) (int, error) {
+	n, err := r.data.Read(p)
+	if r.data.Len() == 0 {
+		return n, r.err
+	}
+	return n, err
+}
 
 func testHTMLResponse(body io.ReadCloser, length int64) *http.Response {
 	return &http.Response{

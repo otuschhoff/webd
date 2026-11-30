@@ -30,8 +30,12 @@ func BenchmarkProxyResponse(b *testing.B) {
 		rewrite, unknownLen bool
 	}{
 		{name: "copy", size: 64 << 10},
+		{name: "tiny_html", size: 256, rewrite: true},
 		{name: "small_html", size: 4 << 10, rewrite: true},
+		{name: "small_html_unknown", size: 4 << 10, rewrite: true, unknownLen: true},
+		{name: "medium_html_unknown", size: 600 << 10, rewrite: true, unknownLen: true},
 		{name: "html_at_limit", size: maxHTMLRewriteBytes, rewrite: true},
+		{name: "html_at_limit_unknown", size: maxHTMLRewriteBytes, rewrite: true, unknownLen: true},
 		{name: "large_html_known", size: 2 * maxHTMLRewriteBytes, rewrite: true},
 		{name: "large_html_unknown", size: 2 * maxHTMLRewriteBytes, rewrite: true, unknownLen: true},
 	} {
@@ -119,6 +123,10 @@ func benchmarkProxy(b *testing.B, body string, rewrite, unknownLen bool) http.Ha
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { closeRouteProxies(routes) })
+	routes[0].proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+		b.Error(err)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+	}
 	return accessLogMiddleware(routes[0].proxy, testLogger(), nil)
 }
 

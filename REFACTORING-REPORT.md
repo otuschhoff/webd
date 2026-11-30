@@ -331,6 +331,75 @@ Darwin lint gate found zero changed-line findings and 195 full-tree
 findings. `govulncheck` found no reachable vulnerabilities in the scanned
 build.
 
+## HTML allocation follow-up
+
+The full-proxy benchmark initially returned 502 at `4bf1eb0`: the route
+builder installed `Rewrite` on a proxy that already had a `Director`.
+`3e75e57` fixes the initialization and exercises the actual route builder in
+the HTTP forwarding and WebSocket tunnel tests. Both sides of the allocation
+comparison include that fix.
+
+On Linux/arm64 (OrbStack on Apple M1 Max), `io.ReadAll` accounted for 99% of
+sampled allocation bytes in the Go 1.25.4 four-worker oversized,
+unknown-length fixture. Bounded doubling reduced churn for that case, but was
+rejected for unknown lengths: on Go 1.27.1 it increased bytes allocated for
+the 600 KiB response from 1.973 to 2.639 MiB/op (+34%) and median benchmark
+time per operation from 2.078 to 2.391 ms (+15%). The final implementation leaves
+unknown lengths on the standard reader.
+
+For eligible known lengths, the allocation hint includes a sentinel byte and
+starts at no more than 32 KiB. It reserves more only after filling the
+initial buffer. The actual read limit remains 1 MiB + 1 byte even if the
+length is understated. Known oversized responses still stream without a
+prefix read. Tests protect pass-through bytes, metadata, read errors returned
+with data (including the sentinel), and close ownership. There is no new pool
+or change to GC settings.
+
+| Go | Known HTML size | Allocated bytes/op, before → after | Allocations/op | Time/op |
+|---|---:|---:|---:|---:|
+| 1.25.4 | 4 KiB | 25.72 → 18.35 KiB (−29%) | 117 → 111 | 60.74 → 48.97 µs |
+| 1.25.4 | 1 MiB | 6.055 → 2.082 MiB (−66%) | 173 → 134.5 | 5.145 → 1.925 ms |
+| 1.27.1 | 4 KiB | 23.92 → 18.26 KiB (−24%) | 120 → 111 | 57.39 → 51.30 µs |
+| 1.27.1 | 1 MiB | 3.169 → 2.082 MiB (−34%) | 160 → 134 | 2.802 → 1.941 ms |
+
+Values are medians of eight alternating samples. The 256-byte fixture had
+no detected timing regression. Some unchanged controls showed timing
+differences in the 100 ms run (copy on Go 1.25.4 and oversized unknown
+HTML on Go 1.27.1) that were not significant in the earlier matched 150 ms
+run; no latency claim is made for those paths.
+
+To reproduce, use the same Linux machine and Go toolchain for both binaries.
+In a disposable copy of the final tree, keep the same benchmark file for
+both builds; replace only `internal/server/server.go` with the version in
+`3e75e57` for `before.test`, then restore the final file for `after.test`.
+Build each with `go test -c -o /tmp/<name>.test ./internal/server`, then run:
+
+```bash
+for sample in {1..8}; do
+  for variant in before after; do
+    "/tmp/$variant.test" -test.run='^$' \
+      -test.bench='^Benchmark(ProxyResponse|ConcurrentOversizedHTML)$' \
+      -test.cpu=4 -test.benchtime=100ms -test.benchmem >> "$variant.txt"
+  done
+done
+benchstat before.txt after.txt
+
+/tmp/before.test -test.run='^$' -test.bench='^BenchmarkConcurrentOversizedHTML$' \
+  -test.cpu=4 -test.benchtime=2s -test.memprofile=/tmp/html.mem
+go tool pprof -top -alloc_space /tmp/before.test /tmp/html.mem
+go tool pprof -top -inuse_space /tmp/before.test /tmp/html.mem
+```
+
+These are loopback fixture results, not estimates of production GC CPU,
+peak live heap, RSS, or p99 latency. The end-of-run heap sample does not
+capture concurrent peak retention. Use representative deployment traffic
+to assess those metrics before further heap work.
+
+Verification: Darwin Go 1.27.4 build, vet, and three shuffled race runs;
+Linux Go 1.25.4 build, vet, and shuffled tests without cgo and with cgo,
+libacl, and the race detector. Pinned Darwin lint reported no changed-line
+findings and 195 full-tree findings.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

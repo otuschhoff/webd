@@ -611,10 +611,10 @@ func rewriteHTMLBaseHref(resp *http.Response, routePrefix, handlerBasePath strin
 	if !canRewriteHTML(resp) {
 		return nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTMLRewriteBytes+1))
+	body, err := readHTMLPrefix(resp.Body, resp.ContentLength)
 	if err != nil {
 		// ReverseProxy still owns the original body on ModifyResponse errors.
-		return fmt.Errorf("read html prefix: %w", err)
+		return err
 	}
 	prefix := bytes.NewReader(body)
 	if len(body) > maxHTMLRewriteBytes {
@@ -644,6 +644,42 @@ func rewriteHTMLBaseHref(resp *http.Response, routePrefix, handlerBasePath strin
 	resp.TransferEncoding = nil
 	resp.Trailer = nil
 	return nil
+}
+
+// readHTMLPrefix uses the declared length only as a sizing hint. The extra byte
+// distinguishes an exact-limit HTML body from one that must be streamed unchanged.
+func readHTMLPrefix(r io.Reader, length int64) ([]byte, error) {
+	const limit = maxHTMLRewriteBytes + 1
+	if length <= 0 || length > maxHTMLRewriteBytes {
+		body, err := io.ReadAll(io.LimitReader(r, limit))
+		if err != nil {
+			return nil, fmt.Errorf("read html prefix: %w", err)
+		}
+		return body, nil
+	}
+	hint := int(length) + 1
+	// Do not reserve a large declared size until actual body bytes have arrived.
+	body := make([]byte, 0, max(512, min(hint, 32<<10)))
+	for len(body) < limit {
+		if len(body) == cap(body) {
+			size := hint
+			if size <= cap(body) {
+				size = min(limit, 2*cap(body))
+			}
+			next := make([]byte, len(body), size)
+			copy(next, body)
+			body = next
+		}
+		n, err := r.Read(body[len(body):cap(body)])
+		body = body[:len(body)+n]
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read html prefix: %w", err)
+		}
+	}
+	return body, nil
 }
 
 func canRewriteHTML(resp *http.Response) bool {
