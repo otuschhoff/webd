@@ -622,164 +622,222 @@ func Validate(cfg *Config) error {
 		return fmt.Errorf("config must contain at least one route")
 	}
 
-	for _, r := range cfg.Routes {
-		prefix := strings.TrimSpace(r.Path)
-		if prefix == "" {
-			prefix = "/"
+	for i := range cfg.Routes {
+		if err := validateRoute(&cfg.Routes[i]); err != nil {
+			return err
 		}
-		if !strings.HasPrefix(prefix, "/") {
-			return fmt.Errorf("path must begin with '/': %q", prefix)
-		}
+	}
+	return nil
+}
 
-		handlerRaw := strings.TrimSpace(r.Handler)
-		redirectRaw := strings.TrimSpace(r.Redirect)
-		hasHandler := handlerRaw != ""
-		hasRedirect := redirectRaw != ""
-		if !hasHandler && !hasRedirect {
-			return fmt.Errorf("either handler or redirect must be set for path %q", prefix)
-		}
+func validateRoute(r *Route) error {
+	prefix := strings.TrimSpace(r.Path)
+	if prefix == "" {
+		prefix = "/"
+	}
+	if !strings.HasPrefix(prefix, "/") {
+		return fmt.Errorf("path must begin with '/': %q", prefix)
+	}
 
-		scheme := ""
-		if hasHandler {
-			u, err := url.Parse(handlerRaw)
-			if err != nil || u.Scheme == "" {
-				return fmt.Errorf("invalid handler for path %q: %q", prefix, r.Handler)
-			}
-			scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
-			if scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" && scheme != "file" {
-				return fmt.Errorf("invalid handler scheme for path %q: %q", prefix, r.Handler)
-			}
-			if scheme == "file" {
-				host := strings.TrimSpace(u.Host)
-				if host != "" && host != "localhost" {
-					return fmt.Errorf("file handler host must be empty or localhost for path %q: %q", prefix, r.Handler)
-				}
-				if strings.TrimSpace(u.Path) == "" || !filepath.IsAbs(u.Path) {
-					return fmt.Errorf("file handler path must be absolute for path %q: %q", prefix, r.Handler)
-				}
-			} else if strings.TrimSpace(u.Host) == "" {
-				return fmt.Errorf("invalid handler for path %q: %q", prefix, r.Handler)
-			}
+	handlerRaw := strings.TrimSpace(r.Handler)
+	redirectRaw := strings.TrimSpace(r.Redirect)
+	hasHandler := handlerRaw != ""
+	hasRedirect := redirectRaw != ""
+	if !hasHandler && !hasRedirect {
+		return fmt.Errorf("either handler or redirect must be set for path %q", prefix)
+	}
+
+	scheme, err := validateHandlerURL(prefix, r.Handler, handlerRaw)
+	if err != nil {
+		return err
+	}
+	if hasRedirect {
+		if err := validateRouteRedirect(r, prefix, redirectRaw); err != nil {
+			return err
 		}
+	}
+
+	if err := validateAllowedIPv4(r.AllowedIPv4, prefix); err != nil {
+		return err
+	}
+
+	if err := validateRouteTLS(r, prefix, scheme, hasRedirect); err != nil {
+		return err
+	}
+	if r.Browse && scheme != "file" {
+		return fmt.Errorf("browse is supported only for file handlers for path %q", prefix)
+	}
+	if r.AbortiveClose && scheme == "file" {
+		return fmt.Errorf("abortive_close is not supported for file handlers for path %q", prefix)
+	}
+	if err := validateRouteRewrites(r, prefix, scheme, hasRedirect); err != nil {
+		return err
+	}
+	return validateRouteWebsocket(r.Websocket, prefix, hasHandler)
+}
+
+func validateHandlerURL(prefix, raw, trimmed string) (string, error) {
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" {
+		return "", fmt.Errorf("invalid handler for path %q: %q", prefix, raw)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch scheme {
+	case "file":
+		host := strings.TrimSpace(u.Host)
+		if host != "" && host != "localhost" {
+			return "", fmt.Errorf("file handler host must be empty or localhost for path %q: %q", prefix, raw)
+		}
+		if strings.TrimSpace(u.Path) == "" || !filepath.IsAbs(u.Path) {
+			return "", fmt.Errorf("file handler path must be absolute for path %q: %q", prefix, raw)
+		}
+	case "http", "https", "ws", "wss":
+		if strings.TrimSpace(u.Host) == "" {
+			return "", fmt.Errorf("invalid handler for path %q: %q", prefix, raw)
+		}
+	default:
+		return "", fmt.Errorf("invalid handler scheme for path %q: %q", prefix, raw)
+	}
+	return scheme, nil
+}
+
+func validateRouteRedirect(r *Route, prefix, trimmed string) error {
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid redirect for path %q: %q", prefix, r.Redirect)
+	}
+	hasOrigin := u.Scheme != "" && u.Host != ""
+	isRelative := u.Scheme == "" && u.Host == "" && strings.TrimSpace(u.Path) != ""
+	if !hasOrigin && !isRelative {
+		return fmt.Errorf("invalid redirect for path %q: %q", prefix, r.Redirect)
+	}
+	if r.AbortiveClose {
+		return fmt.Errorf("abortive_close cannot be used with redirect for path %q", prefix)
+	}
+	return nil
+}
+
+func validateRouteTLS(r *Route, prefix, scheme string, hasRedirect bool) error {
+	if err := validateTrustedCA(r.TrustedCA, prefix, scheme, hasRedirect); err != nil {
+		return err
+	}
+	if !r.Insecure {
+		return nil
+	}
+	if hasRedirect {
+		return fmt.Errorf("insecure cannot be used with redirect for path %q", prefix)
+	}
+	if scheme != "https" && scheme != "wss" {
+		return fmt.Errorf("insecure is supported only for https and wss handlers for path %q", prefix)
+	}
+	if r.TrustedCA != nil {
+		return fmt.Errorf("insecure cannot be combined with trusted_ca for path %q", prefix)
+	}
+	return nil
+}
+
+func validateTrustedCA(ca *TrustedCA, prefix, scheme string, hasRedirect bool) error {
+	if ca == nil {
+		return nil
+	}
+	if hasRedirect {
+		return fmt.Errorf("trusted_ca cannot be used with redirect for path %q", prefix)
+	}
+	caName := strings.TrimSpace(ca.Name)
+	if caName == "" {
+		return fmt.Errorf("trusted_ca.name is required for path %q", prefix)
+	}
+	if !isTrustedCAName(caName) {
+		return fmt.Errorf("trusted_ca.name must contain only letters, digits, dot, dash, or underscore for path %q: %q", prefix, caName)
+	}
+	if strings.TrimSpace(ca.CertPath) == "" {
+		return fmt.Errorf("trusted_ca.cert_path is required for path %q", prefix)
+	}
+	if scheme != "https" && scheme != "wss" {
+		return fmt.Errorf("trusted_ca is supported only for https and wss handlers for path %q", prefix)
+	}
+	return nil
+}
+
+func validateRouteRewrites(r *Route, prefix, scheme string, hasRedirect bool) error {
+	if r.RewriteBaseHref != nil {
 		if hasRedirect {
-			u, err := url.Parse(redirectRaw)
-			if err != nil {
-				return fmt.Errorf("invalid redirect for path %q: %q", prefix, r.Redirect)
-			}
-			if u.Scheme == "" && u.Host == "" {
-				if strings.TrimSpace(u.Path) == "" {
-					return fmt.Errorf("invalid redirect for path %q: %q", prefix, r.Redirect)
-				}
-			} else if u.Scheme == "" || u.Host == "" {
-				return fmt.Errorf("invalid redirect for path %q: %q", prefix, r.Redirect)
-			}
-			if r.AbortiveClose {
-				return fmt.Errorf("abortive_close cannot be used with redirect for path %q", prefix)
-			}
+			return fmt.Errorf("rewrite_base_href cannot be used with redirect for path %q", prefix)
 		}
-
-		for _, raw := range r.AllowedIPv4 {
-			if err := validateAllowedIPv4Entry(raw); err != nil {
-				return fmt.Errorf("invalid allowed_ipv4 for path %q: %w", prefix, err)
-			}
+		if scheme == "file" {
+			return fmt.Errorf("rewrite_base_href is not supported for file handlers for path %q", prefix)
 		}
+	}
 
-		if r.TrustedCA != nil {
-			if hasRedirect {
-				return fmt.Errorf("trusted_ca cannot be used with redirect for path %q", prefix)
-			}
-			caName := strings.TrimSpace(r.TrustedCA.Name)
-			if caName == "" {
-				return fmt.Errorf("trusted_ca.name is required for path %q", prefix)
-			}
-			if !isTrustedCAName(caName) {
-				return fmt.Errorf("trusted_ca.name must contain only letters, digits, dot, dash, or underscore for path %q: %q", prefix, caName)
-			}
-			if strings.TrimSpace(r.TrustedCA.CertPath) == "" {
-				return fmt.Errorf("trusted_ca.cert_path is required for path %q", prefix)
-			}
-			if scheme != "https" && scheme != "wss" {
-				return fmt.Errorf("trusted_ca is supported only for https and wss handlers for path %q", prefix)
-			}
-		}
+	if err := validateRewriteLocation(r.RewriteLocation, prefix, scheme, hasRedirect); err != nil {
+		return err
+	}
 
-		if r.Insecure {
-			if hasRedirect {
-				return fmt.Errorf("insecure cannot be used with redirect for path %q", prefix)
-			}
-			if scheme != "https" && scheme != "wss" {
-				return fmt.Errorf("insecure is supported only for https and wss handlers for path %q", prefix)
-			}
-			if r.TrustedCA != nil {
-				return fmt.Errorf("insecure cannot be combined with trusted_ca for path %q", prefix)
-			}
-		}
+	rewriteHost := strings.TrimSpace(r.RewriteHost)
+	if rewriteHost == "" {
+		return nil
+	}
+	if !hasRedirect && scheme == "file" {
+		return fmt.Errorf("rewrite_host is not supported for file handlers for path %q", prefix)
+	}
+	if strings.Contains(rewriteHost, "/") || strings.Contains(rewriteHost, "\\") {
+		return fmt.Errorf("rewrite_host must be a host header value without path separators for path %q", prefix)
+	}
+	if strings.HasSuffix(rewriteHost, ":") {
+		return fmt.Errorf("rewrite_host must not end with ':' for path %q", prefix)
+	}
+	return nil
+}
 
-		if r.Browse && scheme != "file" {
-			return fmt.Errorf("browse is supported only for file handlers for path %q", prefix)
-		}
+func validateRewriteLocation(rewrite *RewriteLocation, prefix, scheme string, hasRedirect bool) error {
+	if rewrite == nil {
+		return nil
+	}
+	if hasRedirect {
+		return fmt.Errorf("rewrite_location cannot be used with redirect for path %q", prefix)
+	}
+	if scheme == "file" {
+		return fmt.Errorf("rewrite_location is not supported for file handlers for path %q", prefix)
+	}
+	match := strings.TrimSpace(rewrite.Match)
+	if match == "" {
+		return fmt.Errorf("rewrite_location.match is required for path %q", prefix)
+	}
+	if _, err := regexp.Compile(normalizeRegexPattern(match)); err != nil {
+		return fmt.Errorf("invalid rewrite_location.match regex for path %q: %w", prefix, err)
+	}
+	return nil
+}
 
-		if r.AbortiveClose && scheme == "file" {
-			return fmt.Errorf("abortive_close is not supported for file handlers for path %q", prefix)
-		}
+func validateRouteWebsocket(ws *WebsocketValue, prefix string, hasHandler bool) error {
+	if ws == nil || ws.disabled || ws.url == "" {
+		return nil
+	}
+	if !hasHandler {
+		return fmt.Errorf("websocket requires handler for path %q", prefix)
+	}
+	wu, err := url.Parse(ws.url)
+	if err != nil || wu.Scheme == "" {
+		return fmt.Errorf("invalid websocket for path %q: %q", prefix, ws.url)
+	}
+	switch strings.ToLower(strings.TrimSpace(wu.Scheme)) {
+	case "http", "https", "ws", "wss":
+	default:
+		return fmt.Errorf("invalid websocket scheme for path %q (must be ws, wss, http, or https): %q", prefix, ws.url)
+	}
+	if strings.TrimSpace(wu.Host) == "" {
+		return fmt.Errorf("invalid websocket for path %q: missing host in %q", prefix, ws.url)
+	}
+	return nil
+}
 
-		if r.RewriteBaseHref != nil {
-			if hasRedirect {
-				return fmt.Errorf("rewrite_base_href cannot be used with redirect for path %q", prefix)
-			}
-			if scheme == "file" {
-				return fmt.Errorf("rewrite_base_href is not supported for file handlers for path %q", prefix)
-			}
-		}
-
-		if r.RewriteLocation != nil {
-			if hasRedirect {
-				return fmt.Errorf("rewrite_location cannot be used with redirect for path %q", prefix)
-			}
-			if scheme == "file" {
-				return fmt.Errorf("rewrite_location is not supported for file handlers for path %q", prefix)
-			}
-			match := strings.TrimSpace(r.RewriteLocation.Match)
-			if match == "" {
-				return fmt.Errorf("rewrite_location.match is required for path %q", prefix)
-			}
-			if _, err := regexp.Compile(normalizeRegexPattern(match)); err != nil {
-				return fmt.Errorf("invalid rewrite_location.match regex for path %q: %w", prefix, err)
-			}
-		}
-
-		if rewriteHost := strings.TrimSpace(r.RewriteHost); rewriteHost != "" {
-			if hasRedirect {
-				if scheme == "" {
-					scheme = "http"
-				}
-			} else if scheme == "file" {
-				return fmt.Errorf("rewrite_host is not supported for file handlers for path %q", prefix)
-			}
-			if strings.Contains(rewriteHost, "/") || strings.Contains(rewriteHost, "\\") {
-				return fmt.Errorf("rewrite_host must be a host header value without path separators for path %q", prefix)
-			}
-			if strings.HasSuffix(rewriteHost, ":") {
-				return fmt.Errorf("rewrite_host must not end with ':' for path %q", prefix)
-			}
-		}
-
-		if r.Websocket != nil && !r.Websocket.disabled && r.Websocket.url != "" {
-			if !hasHandler {
-				return fmt.Errorf("websocket requires handler for path %q", prefix)
-			}
-			wsRaw := r.Websocket.url
-			wu, err := url.Parse(wsRaw)
-			if err != nil || wu.Scheme == "" {
-				return fmt.Errorf("invalid websocket for path %q: %q", prefix, wsRaw)
-			}
-			wsScheme := strings.ToLower(strings.TrimSpace(wu.Scheme))
-			if wsScheme != "http" && wsScheme != "https" && wsScheme != "ws" && wsScheme != "wss" {
-				return fmt.Errorf("invalid websocket scheme for path %q (must be ws, wss, http, or https): %q", prefix, wsRaw)
-			}
-			if strings.TrimSpace(wu.Host) == "" {
-				return fmt.Errorf("invalid websocket for path %q: missing host in %q", prefix, wsRaw)
-			}
+func validateAllowedIPv4(entries []string, prefix string) error {
+	for _, raw := range entries {
+		if err := validateAllowedIPv4Entry(raw); err != nil {
+			return fmt.Errorf("invalid allowed_ipv4 for path %q: %w", prefix, err)
 		}
 	}
 	return nil

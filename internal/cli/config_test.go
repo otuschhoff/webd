@@ -80,6 +80,105 @@ func TestSourceToRuntime(t *testing.T) {
 	})
 }
 
+func TestLoadSourceSchemaBoundary(t *testing.T) {
+	t.Parallel()
+
+	const source = "routes:\n  - path: /old\n    redirect: /new\n"
+	src := filepath.Join(cliTestDir(t), "source.yaml")
+	writeCLITestFile(t, src, source+"    unknown: true\n")
+	_, err := Load(src)
+	assertCLIError(t, err, "against json schema")
+	writeCLITestFile(t, src, source+"    websocket: false\n")
+	if _, err := Load(src); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestValidateSourceRoute(t *testing.T) {
+	t.Parallel()
+
+	disabledRewrite := false
+	tests := []struct {
+		name  string
+		route Route
+		want  string
+	}{
+		{
+			name:  "handler syntax precedes redirect and allow list",
+			route: Route{Handler: "relative", Redirect: "?query", AllowedIPv4: []string{"bad"}},
+			want:  `invalid handler for path "/": "relative"`,
+		},
+		{
+			name:  "redirect syntax precedes redirect options",
+			route: Route{Redirect: "//example.test/path", AbortiveClose: true},
+			want:  `invalid redirect for path "/": "//example.test/path"`,
+		},
+		{
+			name:  "redirect abortive close precedes allow list",
+			route: Route{Redirect: "/new", AbortiveClose: true, AllowedIPv4: []string{"bad"}},
+			want:  `abortive_close cannot be used with redirect for path "/"`,
+		},
+		{
+			name:  "allow list precedes trust",
+			route: Route{Redirect: "new", AllowedIPv4: []string{"::ffff:192.0.2.1"}, TrustedCA: &TrustedCA{}},
+			want:  `invalid allowed_ipv4 for path "/": invalid IPv4 address "::ffff:192.0.2.1"`,
+		},
+		{
+			name:  "inverted range",
+			route: Route{Redirect: "/new", AllowedIPv4: []string{"192.0.2.2 - 192.0.2.1"}},
+			want:  `invalid allowed_ipv4 for path "/": range start is greater than range end in "192.0.2.2 - 192.0.2.1"`,
+		},
+		{
+			name: "trusted ca fields precede insecure",
+			route: Route{
+				Path:      " /old ",
+				Handler:   "http://example.test",
+				TrustedCA: &TrustedCA{Name: "test"},
+				Insecure:  true,
+			},
+			want: `trusted_ca.cert_path is required for path "/old"`,
+		},
+		{
+			name: "base rewrite precedes location rewrite on dual target",
+			route: Route{
+				Handler:         "http://example.test",
+				Redirect:        "/new",
+				RewriteBaseHref: &disabledRewrite,
+				RewriteLocation: &RewriteLocation{},
+			},
+			want: `rewrite_base_href cannot be used with redirect for path "/"`,
+		},
+		{
+			name: "dual target with websocket and IPv4 list",
+			route: Route{
+				Handler:     "http://example.test",
+				Redirect:    "new",
+				Websocket:   &WebsocketValue{url: "ws://example.test/ws"},
+				RewriteHost: "example.test:8080",
+				AllowedIPv4: []string{" 192.0.2.1 ", "192.0.2.1/24", "192.0.2.2 - 192.0.2.3"},
+			},
+		},
+		{
+			name:  "file browse with redirect accepted at source stage",
+			route: Route{Handler: "file://localhost/srv/site", Redirect: "/new", Browse: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := Validate(&Config{Routes: []Route{tt.route, {Path: "later-invalid-path"}}})
+			want := tt.want
+			if want == "" {
+				want = `path must begin with '/': "later-invalid-path"`
+			}
+			if err == nil || err.Error() != want {
+				t.Errorf("Validate() = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
 func loadRuntimeFixture(t *testing.T, path string) *server.Config {
 	t.Helper()
 	source, err := Load(path)
