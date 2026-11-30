@@ -160,9 +160,8 @@ Rules:
 - `rewrite_location.match` is a required regex pattern (forward-slash-delimited, e.g., `/^http:/^https:/`) used to match Location header values.
 - `rewrite_location.replace` is a required replacement string (supports regex backreferences) applied when `match` succeeds.
 - By default, all proxy handler Location headers are rewritten to HTTPS and the frontend request host, overriding backend redirects. Custom `rewrite_location` patterns are applied after this normalization.
-- `rewrite_base_href` is optional (boolean, default `true`) and supported only for proxy handlers.
-- When `rewrite_base_href: true` (default), `webd` injects or updates the HTML `<base href>` tag in the response document `<head>` to match the frontend route path plus handler subpath, ensuring relative links work correctly in proxied content.
-- Set `rewrite_base_href: false` to disable automatic base href rewriting for a specific route.
+- `rewrite_base_href` is optional (boolean, default `false`) and supported only for proxy handlers.
+- Set `rewrite_base_href: true` on a route to inject or update the HTML `<base href>` tag in the response document `<head>` to match the frontend route path plus handler subpath, ensuring relative links work correctly in proxied content.
 - Rewriting applies only to full, unencoded HTML responses up to 1 MiB. Larger bodies stream unchanged. When the length is unknown, `webd` reads at most 1 MiB plus one byte before deciding whether to rewrite or stream.
 - The longest matching path wins at a segment boundary: `/api` matches `/api` and `/api/items`, but not `/apiculture`. Empty and slash-only route paths mean `/`; trailing slashes are ignored when matching and checking duplicates.
 
@@ -594,7 +593,7 @@ Runtime behavior highlights:
 - For proxy handlers, `webd` performs automatic response rewriting:
   - Location headers are normalized to HTTPS + frontend request host (default behavior for all redirects).
   - Custom `rewrite_location` regex patterns are applied after normalization for multi-backend scenarios.
-  - HTML `<base href>` tags are injected/updated in response documents (enabled by default, can opt-out with `rewrite_base_href: false`) to ensure relative links work with the proxied path.
+  - Proxy routes can opt in to HTML `<base href>` injection and updates with `rewrite_base_href: true` so relative links work with the proxied path.
 - Proxy requests to loopback IP backends use the direct IPv4 address; if TLS hostname verification fails, `webd` retries against `localhost` to support local backends with localhost-signed certificates.
 - `webd` accepts no flags/subcommands; control operations are in `webctl`.
 - `webd` requires effective UID in the 500-999 range.

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 )
@@ -79,6 +80,30 @@ type trackedTunnel struct {
 func (c *trackedTunnel) Close() error {
 	c.closed.Do(func() { c.err = closeTunnelConn(c.Conn) })
 	return c.err
+}
+
+func (c *trackedTunnel) ReadFrom(src io.Reader) (int64, error) {
+	return copyTunnel(c.Conn, src)
+}
+
+func (c *trackedTunnel) WriteTo(dst io.Writer) (int64, error) {
+	return copyTunnel(dst, c.Conn)
+}
+
+func copyTunnel(dst io.Writer, src io.Reader) (int64, error) {
+	var buf []byte
+	_, writesTo := src.(io.WriterTo)
+	_, readsFrom := dst.(io.ReaderFrom)
+	if !writesTo && !readsFrom {
+		// Each blocked upgrade copy holds its buffer for the life of the tunnel.
+		// One TLS record's worth is enough without retaining the 32 KiB default.
+		buf = make([]byte, 16<<10)
+	}
+	n, err := io.CopyBuffer(dst, src, buf)
+	if err != nil {
+		return n, fmt.Errorf("copy upgraded connection: %w", err)
+	}
+	return n, nil
 }
 
 func closeTunnelConn(conn net.Conn) error {

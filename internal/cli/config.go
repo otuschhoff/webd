@@ -110,7 +110,7 @@ type Route struct {
 	// RewriteLocation rewrites upstream Location response header values using a regex.
 	RewriteLocation *RewriteLocation `yaml:"rewrite_location,omitempty" json:"rewrite_location,omitempty"`
 	// RewriteBaseHref controls HTML <base href> normalization for proxied handlers.
-	// Default behavior is enabled; set to false to disable.
+	// Rewriting is disabled unless explicitly enabled.
 	RewriteBaseHref *bool `yaml:"rewrite_base_href,omitempty" json:"rewrite_base_href,omitempty"`
 	// RewriteHost overrides the Host header sent to the backend for proxied handlers.
 	RewriteHost string `yaml:"rewrite_host,omitempty" json:"rewrite_host,omitempty"`

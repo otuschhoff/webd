@@ -164,18 +164,20 @@ func parseListenPort(addr string) string {
 }
 
 func handleRouteRequest(w http.ResponseWriter, r *http.Request, matcher *routeTrieNode, errLog *log.Logger) bool {
-	clientIP := handleRequestRemoteIP(r)
 	route := matcher.match(r.URL.Path)
 	if route == nil {
 		return false
 	}
-	return handleMatchedRouteRequest(w, r, *route, clientIP, errLog)
+	return handleMatchedRouteRequest(w, r, *route, errLog)
 }
 
-func handleMatchedRouteRequest(w http.ResponseWriter, r *http.Request, route routeProxy, clientIP string, errLog *log.Logger) bool {
-	if len(route.allowedIPv4Ranges) > 0 && !isClientIPv4Allowed(clientIP, route.allowedIPv4Ranges) {
-		handleForbiddenRequest(w, r, route.prefix, clientIP, errLog)
-		return true
+func handleMatchedRouteRequest(w http.ResponseWriter, r *http.Request, route routeProxy, errLog *log.Logger) bool {
+	if len(route.allowedIPv4Ranges) > 0 {
+		clientIP := handleRequestRemoteIP(r)
+		if !isClientIPv4Allowed(clientIP, route.allowedIPv4Ranges) {
+			handleForbiddenRequest(w, r, route.prefix, clientIP, errLog)
+			return true
+		}
 	}
 	if route.redirectTarget != "" {
 		handleRedirectRequest(w, r, route.redirectTarget)

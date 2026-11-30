@@ -429,6 +429,59 @@ findings. As a negative control, an overlay using the pre-fix route builder
 from `4bf1eb0` made the startup forwarding assertion fail with the original
 502. No production code changed.
 
+### Proxy workload follow-up
+
+The standard-library upgrade bridge holds two `io.Copy` buffers while an
+HTTPS-fronted tunnel is idle; the HTTP response buffer pool is not involved.
+The tracked connection now supplies 16 KiB fallback buffers without replacing
+the bridge or pooling buffers across tunnels. It leaves `io.Copy` fast paths
+available when the underlying endpoints support them. Established WebSockets
+still have no idle or lifetime deadlines and still close on daemon shutdown.
+
+For parsed 403/404 requests, a baseline allocation profile pointed to the
+access-log middleware and `http.Error`, among other costs. Access logging now
+passes the formatted line directly to `log.Logger.Output`, avoiding variadic
+boxing, and reserves less unused space in typical records. The router extracts
+the direct IP for authorization only when a matching route has an allow-list.
+The response body, headers, access logs, and denial diagnostic are unchanged.
+An alternative stack-buffer formatter for the denial diagnostic reduced the
+allocation count but increased bytes per 403, so it was discarded. Malformed
+requests rejected by `net/http` before routing are outside these measurements.
+
+Final medians versus `9507487`: Linux/arm64, Go 1.25.4, Apple M1 Max,
+eight alternating runs per revision.
+
+| Fixture | Bytes before → after | Allocations/op before → after |
+|---|---:|---:|
+| 64 idle TLS WebSockets | 109.96 → 78.01 KiB live heap/tunnel | — |
+| Parsed 404 | 280 → 232 B/op | 7 → 6 |
+| Allow-list 403 | 328 → 280 B/op | 10 → 9 |
+| 512 B proxied response | 13.51 → 13.47 KiB/op | 109 → 108 |
+| 256 KiB streaming POST | 47.80 → 47.59 KiB/op | 111 → 110 |
+| 8 MiB streaming POST | 47.26 → 46.90 KiB/op | 111 → 110 |
+
+No statistically clear change in proxy HTTP throughput or in allocated
+bytes/op for the proxied requests. Upload allocations did not grow with the
+body size in this fixture; no upload buffering, limits, or timeout changes
+were needed. A separate pipe-backed test checks that the backend receives
+bytes before upload completion, verifies byte fidelity, and exercises client
+cancellation. Route-level HTML rewriting remains opt-in.
+
+To reproduce, copy `internal/server/workload_bench_test.go` into a disposable
+`9507487` checkout and compile both revisions with
+`CGO_ENABLED=0 go test -c ./internal/server`. Alternate the binaries on the
+same idle host, using these flags and separate outputs for `benchstat`:
+
+```sh
+./server.test -test.run '^$' -test.bench 'RejectedRequest|LoggedProxy' -test.benchmem -test.benchtime 225ms
+./server.test -test.run '^$' -test.bench IdleWebSockets -test.benchtime 1x
+```
+
+The rejection fixture formats and writes log records to an in-process sink,
+not syslog. The WebSocket snapshot includes both loopback peers, is taken
+after a GC while all tunnels are parked, and is followed by a frame exchange.
+It measures live heap, not peak RSS, stack memory, or bulk WebSocket throughput.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

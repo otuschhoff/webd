@@ -1005,13 +1005,13 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		if isWebSocketUpgrade(r) {
-			logger.Print(buildWebSocketAccessStartLogLine(
-				start,
-				handleRequestRemoteIP(r),
-				r.Method,
-				r.URL.RequestURI(),
-				r.UserAgent(),
-			))
+			ip, uri, agent := handleRequestRemoteIP(r), r.URL.RequestURI(), r.UserAgent()
+			var line strings.Builder
+			line.Grow(len(ip) + len(r.Method) + len(uri) + len(agent) + 52)
+			writeAccessLogPrefix(&line, start, ip, r.Method, uri)
+			line.WriteString(" s=ws_start a=")
+			writeLogQuote(&line, agent)
+			_ = logger.Output(2, line.String()) // Like Print, access logging does not fail requests.
 		}
 		rec := &statusRecorder{ResponseWriter: w, tunnels: tunnels}
 		defer func() {
@@ -1029,7 +1029,7 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 		}
 		dur := time.Since(start)
 
-		logger.Print(buildAccessLogLine(
+		line := buildAccessLogLine(
 			start,
 			handleRequestRemoteIP(r),
 			r.Method,
@@ -1038,65 +1038,38 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 			rec.size,
 			dur.Milliseconds(),
 			r.UserAgent(),
-		))
+		)
+		_ = logger.Output(2, line)
 	})
 }
 
-func buildWebSocketAccessStartLogLine(start time.Time, ip, method, uri, userAgent string) string {
-	var b strings.Builder
-	b.Grow(len(ip) + len(method) + len(uri) + len(userAgent) + 96)
-
-	start = start.UTC()
-	b.WriteString("t=")
-	var timeBuf [len(time.RFC3339)]byte
-	b.Write(start.AppendFormat(timeBuf[:0], time.RFC3339))
-	b.WriteString(" i=")
-	b.WriteString(ip)
-	b.WriteString(" x=")
-	b.WriteString(method)
-	b.WriteString(" u=")
-	b.WriteString(uri)
-	b.WriteString(" s=ws_start")
-	b.WriteString(" a=")
-	appendQuotedStringToBuilder(&b, userAgent)
-
-	return b.String()
+func writeAccessLogPrefix(line *strings.Builder, start time.Time, ip, method, uri string) {
+	var timestamp [len(time.RFC3339)]byte
+	line.WriteString("t=")
+	line.Write(start.UTC().AppendFormat(timestamp[:0], time.RFC3339))
+	line.WriteString(" i=")
+	line.WriteString(ip)
+	line.WriteString(" x=")
+	line.WriteString(method)
+	line.WriteString(" u=")
+	line.WriteString(uri)
 }
 
 func buildAccessLogLine(start time.Time, ip, method, uri string, status, size int, durationMs int64, userAgent string) string {
-	var b strings.Builder
-	b.Grow(len(ip) + len(method) + len(uri) + len(userAgent) + 96)
-
-	start = start.UTC()
-	b.WriteString("t=")
-	var timeBuf [len(time.RFC3339)]byte
-	b.Write(start.AppendFormat(timeBuf[:0], time.RFC3339))
-	b.WriteString(" i=")
-	b.WriteString(ip)
-	b.WriteString(" x=")
-	b.WriteString(method)
-	b.WriteString(" u=")
-	b.WriteString(uri)
-	b.WriteString(" c=")
-	appendIntToBuilder(&b, int64(status))
-	b.WriteString(" b=")
-	appendIntToBuilder(&b, int64(size))
-	b.WriteString(" d=")
-	appendIntToBuilder(&b, durationMs)
-	b.WriteString(" a=")
-	appendQuotedStringToBuilder(&b, userAgent)
-
-	return b.String()
+	var line strings.Builder
+	line.Grow(len(ip) + len(method) + len(uri) + len(userAgent) + 64)
+	writeAccessLogPrefix(&line, start, ip, method, uri)
+	var numbers [72]byte // Three 3-byte labels and up to 20 decimal bytes per int64.
+	out := strconv.AppendInt(append(numbers[:0], " c="...), int64(status), 10)
+	out = strconv.AppendInt(append(out, " b="...), int64(size), 10)
+	out = strconv.AppendInt(append(out, " d="...), durationMs, 10)
+	line.Write(out)
+	line.WriteString(" a=")
+	writeLogQuote(&line, userAgent)
+	return line.String()
 }
 
-func appendIntToBuilder(b *strings.Builder, v int64) {
-	var buf [20]byte
-	out := strconv.AppendInt(buf[:0], v, 10)
-	b.Write(out)
-}
-
-func appendQuotedStringToBuilder(b *strings.Builder, value string) {
-	var local [256]byte
-	quoted := strconv.AppendQuote(local[:0], value)
-	b.Write(quoted)
+func writeLogQuote(line *strings.Builder, value string) {
+	var buf [256]byte
+	line.Write(strconv.AppendQuote(buf[:0], value))
 }
