@@ -2,9 +2,35 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 )
+
+func TestACMEServiceDoesNotStopAfterFailedStart(t *testing.T) {
+	t.Parallel()
+
+	startErr := errors.New("failed to start")
+	systemctl := func(args ...string) (string, error) {
+		switch args[0] {
+		case "show":
+			return " failed\n", nil
+		case "start":
+			return "", startErr
+		default:
+			t.Fatalf("unexpected systemctl call: %v", args)
+			return "", nil
+		}
+	}
+	unexpected := func() error {
+		t.Fatal("readiness or issuance ran after failed start")
+		return nil
+	}
+	err := withACMEService(systemctl, unexpected, unexpected)
+	if !errors.Is(err, startErr) || err.Error() != fmt.Sprintf("start webd for acme: %s", startErr) {
+		t.Fatalf("error = %v, want wrapped start error", err)
+	}
+}
 
 func TestACMEServiceOwnership(t *testing.T) {
 	t.Parallel()

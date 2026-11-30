@@ -75,54 +75,78 @@ func runLetsEncrypt(logOut io.Writer, opts LetsEncryptOptions) error {
 		return fmt.Errorf("letsencrypt requires root to write cert/key paths and challenge files")
 	}
 
-	host := strings.TrimSpace(opts.Host)
-	if host == "" {
-		host, err = localFQDN()
-		if err != nil {
-			return fmt.Errorf("resolve local fqdn: %w", err)
-		}
-	}
-	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
-	if hostErr := validateACMEHost(host); hostErr != nil {
-		return hostErr
-	}
-
-	now := time.Now().UTC()
-	certPath, keyPath, useDefaultLayout, err := resolveLetsEncryptOutputPaths(host, opts.CertPath, opts.KeyPath, now)
+	host, err := resolveACMEHost(opts.Host, localFQDN)
 	if err != nil {
 		return err
 	}
-	runUID, runGID, err := lookupRunUser(opts.Reload.RunUser)
+	output, err := planACMEOutput(opts, host, time.Now().UTC())
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(certPath), 0o755); err != nil {
-		return fmt.Errorf("create cert output dir for %s: %w", certPath, err)
-	}
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
-		return fmt.Errorf("create key output dir for %s: %w", keyPath, err)
-	}
-
-	if err := ensureChallengeDir(opts.ChallengeDir, runUID, runGID); err != nil {
+	challenge, err := prepareACMEFiles(opts, output)
+	if err != nil {
 		return err
 	}
 
 	return withACMEService(runSystemctl, waitForACMEHTTP, func() error {
-		return issueLetsEncrypt(opts, acmeOutput{
-			host: host, cert: certPath, key: keyPath, defaultLayout: useDefaultLayout,
-			now: now, uid: runUID, gid: runGID,
-		}, logs)
+		return issueLetsEncrypt(opts, output, challenge, logs)
 	})
+}
+
+func resolveACMEHost(configured string, resolveLocal func() (string, error)) (string, error) {
+	host := strings.TrimSpace(configured)
+	if host == "" {
+		resolved, err := resolveLocal()
+		if err != nil {
+			return "", fmt.Errorf("resolve local fqdn: %w", err)
+		}
+		host = resolved
+	}
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if err := validateACMEHost(host); err != nil {
+		return "", err
+	}
+	return host, nil
 }
 
 type acmeOutput struct {
 	host, cert, key string
 	defaultLayout   bool
 	now             time.Time
-	uid, gid        int
 }
 
-func issueLetsEncrypt(opts LetsEncryptOptions, output acmeOutput, logs *app.LoggerSet) error {
+func planACMEOutput(opts LetsEncryptOptions, host string, now time.Time) (acmeOutput, error) {
+	certPath, keyPath, useDefaultLayout, err := resolveLetsEncryptOutputPaths(host, opts.CertPath, opts.KeyPath, now)
+	if err != nil {
+		return acmeOutput{}, err
+	}
+	return acmeOutput{host: host, cert: certPath, key: keyPath, defaultLayout: useDefaultLayout, now: now}, nil
+}
+
+type acmeChallengeDir struct {
+	path     string
+	uid, gid int
+}
+
+func prepareACMEFiles(opts LetsEncryptOptions, output acmeOutput) (acmeChallengeDir, error) {
+	runUID, runGID, err := lookupRunUser(opts.Reload.RunUser)
+	if err != nil {
+		return acmeChallengeDir{}, err
+	}
+	//nolint:gosec // Preserve traversability of certificate directories for consumers.
+	if err := os.MkdirAll(filepath.Dir(output.cert), 0o755); err != nil {
+		return acmeChallengeDir{}, fmt.Errorf("create cert output dir for %s: %w", output.cert, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(output.key), 0o700); err != nil {
+		return acmeChallengeDir{}, fmt.Errorf("create key output dir for %s: %w", output.key, err)
+	}
+	if err := ensureChallengeDir(opts.ChallengeDir, runUID, runGID); err != nil {
+		return acmeChallengeDir{}, err
+	}
+	return acmeChallengeDir{path: opts.ChallengeDir, uid: runUID, gid: runGID}, nil
+}
+
+func issueLetsEncrypt(opts LetsEncryptOptions, output acmeOutput, challenge acmeChallengeDir, logs *app.LoggerSet) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 
@@ -130,11 +154,19 @@ func issueLetsEncrypt(opts LetsEncryptOptions, output acmeOutput, logs *app.Logg
 	if err != nil {
 		return err
 	}
-	pair, err := requestACMEPair(ctx, client, opts.ChallengeDir, output)
+	pair, err := requestACMEPair(ctx, client, output.host, challenge)
 	if err != nil {
 		return err
 	}
-	return publishACMEPair(opts, output, logs, pair.cert, pair.key)
+	return publishACMEPair(opts, output, logs, pair, acmePublishEffects{
+		installPair: func(files []managedFile) error {
+			return installManagedFiles(files, nil, nil)
+		},
+		installLinks: ensureLetsEncryptDefaultSymlinks,
+		grantAccess:  grantACMEPostfixAccess,
+		reloadMail:   checkAndReloadPostfix,
+		deploy:       Run,
+	})
 }
 
 func registerACMEAccount(ctx context.Context, opts LetsEncryptOptions, host string) (*acme.Client, error) {
@@ -166,10 +198,10 @@ type acmePair struct {
 	cert, key []byte
 }
 
-func requestACMEPair(ctx context.Context, client *acme.Client, challengeDir string, output acmeOutput) (_ acmePair, result error) {
-	order, err := client.AuthorizeOrder(ctx, acme.DomainIDs(output.host))
+func requestACMEPair(ctx context.Context, client *acme.Client, host string, dir acmeChallengeDir) (_ acmePair, result error) {
+	order, err := client.AuthorizeOrder(ctx, acme.DomainIDs(host))
 	if err != nil {
-		return acmePair{}, fmt.Errorf("create acme order for %q: %w", output.host, err)
+		return acmePair{}, fmt.Errorf("create acme order for %q: %w", host, err)
 	}
 
 	challengeFiles := make([]string, 0, len(order.AuthzURLs))
@@ -182,7 +214,7 @@ func requestACMEPair(ctx context.Context, client *acme.Client, challengeDir stri
 	}()
 
 	for _, authzURL := range order.AuthzURLs {
-		tokenPath, authErr := stageACMEAuthorization(ctx, client, authzURL, challengeDir, output)
+		tokenPath, authErr := stageACMEAuthorization(ctx, client, authzURL, dir)
 		if tokenPath != "" {
 			challengeFiles = append(challengeFiles, tokenPath)
 		}
@@ -190,11 +222,11 @@ func requestACMEPair(ctx context.Context, client *acme.Client, challengeDir stri
 			return acmePair{}, authErr
 		}
 	}
-	cert, key, err := finalizeACMEPair(ctx, client, order.URI, output.host)
+	cert, key, err := finalizeACMEPair(ctx, client, order.URI, host)
 	return acmePair{cert: cert, key: key}, err
 }
 
-func stageACMEAuthorization(ctx context.Context, client *acme.Client, authzURL, dir string, output acmeOutput) (string, error) {
+func stageACMEAuthorization(ctx context.Context, client *acme.Client, authzURL string, dir acmeChallengeDir) (string, error) {
 	authz, err := client.GetAuthorization(ctx, authzURL)
 	if err != nil {
 		return "", fmt.Errorf("get authorization %s: %w", authzURL, err)
@@ -221,8 +253,8 @@ func stageACMEAuthorization(ctx context.Context, client *acme.Client, authzURL, 
 	if err != nil {
 		return "", fmt.Errorf("build challenge response for %s: %w", authzURL, err)
 	}
-	tokenPath := filepath.Join(dir, challenge.Token)
-	if createErr := createACMEToken(tokenPath, keyAuth, output.uid, output.gid); createErr != nil {
+	tokenPath := filepath.Join(dir.path, challenge.Token)
+	if createErr := createACMEToken(tokenPath, keyAuth, dir.uid, dir.gid); createErr != nil {
 		return "", fmt.Errorf("write challenge token %s: %w", tokenPath, createErr)
 	}
 	if _, acceptErr := client.Accept(ctx, challenge); acceptErr != nil {
@@ -273,19 +305,33 @@ func finalizeACMEPair(ctx context.Context, client *acme.Client, orderURI, host s
 	return certPEM, keyPEM, nil
 }
 
-func publishACMEPair(opts LetsEncryptOptions, output acmeOutput, logs *app.LoggerSet, certPEM, keyPEM []byte) error {
+type acmePublishEffects struct {
+	installPair  func([]managedFile) error
+	installLinks func(string, time.Time) error
+	grantAccess  func(acmeOutput, *log.Logger)
+	reloadMail   func(*log.Logger, *log.Logger, string, string) error
+	deploy       func(Options) error
+}
+
+func publishACMEPair(
+	opts LetsEncryptOptions,
+	output acmeOutput,
+	logs *app.LoggerSet,
+	pair acmePair,
+	effects acmePublishEffects,
+) error {
 	host, certPath, keyPath := output.host, output.cert, output.key
 	opsLog, errLog := logs.Ops, logs.Error
 	files := []managedFile{
-		{path: certPath, data: certPEM, mode: 0o644, uid: -1, gid: -1},
-		{path: keyPath, data: keyPEM, mode: 0o600, uid: -1, gid: -1},
+		{path: certPath, data: pair.cert, mode: 0o644, uid: -1, gid: -1},
+		{path: keyPath, data: pair.key, mode: 0o600, uid: -1, gid: -1},
 	}
-	if err := installManagedFiles(files, nil, nil); err != nil {
+	if err := effects.installPair(files); err != nil {
 		return fmt.Errorf("publish issued certificate and key: %w", err)
 	}
 
 	if output.defaultLayout {
-		if err := ensureLetsEncryptDefaultSymlinks(host, output.now); err != nil {
+		if err := effects.installLinks(host, output.now); err != nil {
 			return err
 		}
 	}
@@ -293,11 +339,11 @@ func publishACMEPair(opts LetsEncryptOptions, output acmeOutput, logs *app.Logge
 
 	// Set ACLs for postfix user if not disabled
 	if !opts.NoPostfixACL {
-		grantACMEPostfixAccess(output, errLog)
+		effects.grantAccess(output, errLog)
 	}
 
 	// Check if postfix config references the cert/key and reload if needed
-	if err := checkAndReloadPostfix(opsLog, errLog, certPath, keyPath); err != nil {
+	if err := effects.reloadMail(opsLog, errLog, certPath, keyPath); err != nil {
 		// This is already handled as a warning inside checkAndReloadPostfix, so just log
 		errLog.Printf("postfix reload check error: %v", err)
 	}
@@ -309,7 +355,7 @@ func publishACMEPair(opts LetsEncryptOptions, output acmeOutput, logs *app.Logge
 	reload := opts.Reload
 	reload.TLSCertSource = certPath
 	reload.TLSKeySource = keyPath
-	if err := Run(reload); err != nil {
+	if err := effects.deploy(reload); err != nil {
 		return fmt.Errorf("deploy certificate to running webd: %w", err)
 	}
 	opsLog.Printf("deployed letsencrypt certificate host=%q", host)
@@ -496,6 +542,11 @@ func defaultACMEEmailForHost(host string) string {
 	return "it@" + domain
 }
 
+const (
+	acmeCertsBase = "/etc/pki/tls/certs"
+	acmeKeysBase  = "/etc/pki/tls/private"
+)
+
 func resolveLetsEncryptOutputPaths(host, certPath, keyPath string, now time.Time) (string, string, bool, error) {
 	trimmedCert := strings.TrimSpace(certPath)
 	trimmedKey := strings.TrimSpace(keyPath)
@@ -509,8 +560,8 @@ func resolveLetsEncryptOutputPaths(host, certPath, keyPath string, now time.Time
 			return "", "", false, fmt.Errorf("resolve default cert/key paths: host is empty")
 		}
 		dateDir := now.Format("2006-01-02")
-		cert := filepath.Join("/etc/pki/tls/certs", fqdn, dateDir, fqdn+".crt")
-		key := filepath.Join("/etc/pki/tls/private", fqdn, dateDir, fqdn+".key")
+		cert := filepath.Join(acmeCertsBase, fqdn, dateDir, fqdn+".crt")
+		key := filepath.Join(acmeKeysBase, fqdn, dateDir, fqdn+".key")
 		return cert, key, true, nil
 	}
 
@@ -520,10 +571,19 @@ func resolveLetsEncryptOutputPaths(host, certPath, keyPath string, now time.Time
 	return "", "", false, fmt.Errorf("--key-path must be provided when --cert-path is set")
 }
 
-func ensureLetsEncryptDefaultSymlinks(host string, now time.Time) error {
+type acmeLink struct {
+	path, target string
+}
+
+type acmeDefaultLayout struct {
+	certDir, keyDir string
+	links           []acmeLink
+}
+
+func planACMEDefaultLayout(host string, now time.Time) (acmeDefaultLayout, error) {
 	fqdn := strings.TrimSuffix(strings.TrimSpace(host), ".")
 	if fqdn == "" {
-		return fmt.Errorf("create default letsencrypt symlinks: host is empty")
+		return acmeDefaultLayout{}, fmt.Errorf("create default letsencrypt symlinks: host is empty")
 	}
 	short := fqdn
 	if i := strings.IndexByte(fqdn, '.'); i > 0 {
@@ -531,51 +591,41 @@ func ensureLetsEncryptDefaultSymlinks(host string, now time.Time) error {
 	}
 	dateDir := now.Format("2006-01-02")
 
-	certsBase := "/etc/pki/tls/certs"
-	keysBase := "/etc/pki/tls/private"
+	return acmeDefaultLayout{
+		certDir: filepath.Join(acmeCertsBase, fqdn, dateDir),
+		keyDir:  filepath.Join(acmeKeysBase, fqdn, dateDir),
+		links: []acmeLink{
+			{path: filepath.Join(acmeCertsBase, fqdn, "current"), target: dateDir},
+			{path: filepath.Join(acmeKeysBase, fqdn, "current"), target: dateDir},
+			{path: filepath.Join(acmeCertsBase, "self"), target: fqdn},
+			{path: filepath.Join(acmeKeysBase, "self"), target: fqdn},
+			{path: filepath.Join(acmeCertsBase, "self.crt"), target: filepath.Join("self", "current", fqdn+".crt")},
+			{path: filepath.Join(acmeKeysBase, "self.key"), target: filepath.Join("self", "current", fqdn+".key")},
+			{path: filepath.Join(acmeCertsBase, fqdn+".crt"), target: "self.crt"},
+			{path: filepath.Join(acmeKeysBase, fqdn+".key"), target: "self.key"},
+			{path: filepath.Join(acmeCertsBase, short+".crt"), target: "self.crt"},
+			{path: filepath.Join(acmeKeysBase, short+".key"), target: "self.key"},
+		},
+	}, nil
+}
 
-	if err := os.MkdirAll(filepath.Join(certsBase, fqdn, dateDir), 0o755); err != nil {
+func ensureLetsEncryptDefaultSymlinks(host string, now time.Time) error {
+	layout, err := planACMEDefaultLayout(host, now)
+	if err != nil {
+		return err
+	}
+	//nolint:gosec // The dated certificate directory must be traversable by consumers.
+	if err := os.MkdirAll(layout.certDir, 0o755); err != nil {
 		return fmt.Errorf("create cert dated dir: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(keysBase, fqdn, dateDir), 0o700); err != nil {
+	if err := os.MkdirAll(layout.keyDir, 0o700); err != nil {
 		return fmt.Errorf("create key dated dir: %w", err)
 	}
-
-	if err := ensureSymlink(filepath.Join(certsBase, fqdn, "current"), dateDir); err != nil {
-		return err
+	for _, link := range layout.links {
+		if err := ensureSymlink(link.path, link.target); err != nil {
+			return err
+		}
 	}
-	if err := ensureSymlink(filepath.Join(keysBase, fqdn, "current"), dateDir); err != nil {
-		return err
-	}
-
-	if err := ensureSymlink(filepath.Join(certsBase, "self"), fqdn); err != nil {
-		return err
-	}
-	if err := ensureSymlink(filepath.Join(keysBase, "self"), fqdn); err != nil {
-		return err
-	}
-
-	if err := ensureSymlink(filepath.Join(certsBase, "self.crt"), filepath.Join("self", "current", fqdn+".crt")); err != nil {
-		return err
-	}
-	if err := ensureSymlink(filepath.Join(keysBase, "self.key"), filepath.Join("self", "current", fqdn+".key")); err != nil {
-		return err
-	}
-
-	if err := ensureSymlink(filepath.Join(certsBase, fqdn+".crt"), "self.crt"); err != nil {
-		return err
-	}
-	if err := ensureSymlink(filepath.Join(keysBase, fqdn+".key"), "self.key"); err != nil {
-		return err
-	}
-
-	if err := ensureSymlink(filepath.Join(certsBase, short+".crt"), "self.crt"); err != nil {
-		return err
-	}
-	if err := ensureSymlink(filepath.Join(keysBase, short+".key"), "self.key"); err != nil {
-		return err
-	}
-
 	return nil
 }
 
