@@ -614,6 +614,58 @@ the same connection count, kernel, Go toolchain, and runtime settings; don't
 compare these numbers directly to the earlier three-peer heap fixture. CI
 checks the sampling path with four tunnels, without a memory threshold.
 
+#### Retained-heap profiles and one-sided buffer experiment
+
+The Linux benchmark can optionally write paired heap profiles from the child
+process. Use an existing output directory and keep it private: profiles contain
+allocation stack traces and executable metadata.
+
+```sh
+profiles="$(mktemp -d)"
+CGO_ENABLED=0 go test -tags=integration -c -o "$profiles/server.test" ./internal/server
+WEBD_BENCH_HEAP_DIR="$profiles" GODEBUG=memprofilerate=16384 \
+  "$profiles/server.test" -test.run '^$' \
+  -test.bench '^BenchmarkDaemonIdleWebSockets$/^512$' -test.benchtime=1x
+for sample in "$profiles"/webd-daemon-*; do
+  go tool pprof -top -inuse_space -base "$sample/heap-1.pb.gz" \
+    "$profiles/server.test" "$sample/heap-2.pb.gz"
+done
+```
+
+In three Linux/arm64 Go 1.26.0 runs, `copyTunnel` accounted for 59–61% of the
+sampled live heap increase at 512 tunnels. Disable profile output and use the
+default sampling rate when comparing memory and timing; profile generation
+itself can affect the measurements.
+
+Against `2a7e107`, reducing only the client-to-upstream fallback buffer from
+16 to 8 KiB reduced median daemon live heap from 53.16 to 45.16 KiB/tunnel and
+RSS delta from 102.59 to 93.56 KiB/tunnel (ten interleaved Linux/arm64 Go 1.26.0
+samples). The 256 KiB echo exchange regressed from 329.9 to 342.4 µs (+3.78%,
+`p=0.015`); the small exchange showed no clear change. Keep both 16 KiB
+defaults: the local echo fixture does not establish a deployment traffic
+asymmetry that would justify the trade-off.
+
+#### Fixed rejection header allocation
+
+The parsed router 403/404 path now allocates one array for the two fixed
+header values. Each value has its own capacity-limited slice, and each
+response owns its array; tests cover both append and cross-response isolation.
+Response and audit semantics are unchanged.
+
+Ten interleaved Linux/arm64 Go 1.26.0 samples against `2a7e107`, using the
+rejection benchmark command above:
+
+| Fixture | Allocations/op before → after | B/op (unchanged) |
+|---|---:|---:|
+| 404, in-process sink | 4 → 3 | 192 |
+| 403, in-process sink | 7 → 6 | 240 |
+| 404, local Unix syslog | 10 → 9 | 376 |
+| 403, local Unix syslog | 19 → 18 | 608 |
+
+Neither local syslog fixture showed a clear timing change. The deployed logging
+sink was not available for profiling; no changes were made to syslog or audit
+event delivery.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

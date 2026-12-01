@@ -237,8 +237,10 @@ func writeRejection(w http.ResponseWriter, status int, body []byte) {
 	h := w.Header()
 	// Match http.Error: discard a stale length but preserve Content-Encoding.
 	h.Del("Content-Length")
-	h.Set("Content-Type", "text/plain; charset=utf-8")
-	h.Set("X-Content-Type-Options", "nosniff")
+	// One allocation per response; appending to either value cannot overwrite the other.
+	values := [2]string{"text/plain; charset=utf-8", "nosniff"}
+	h["Content-Type"] = values[:1:1]
+	h["X-Content-Type-Options"] = values[1:]
 	w.WriteHeader(status)
 	_, _ = w.Write(body) // Like http.Error, the response is already committed.
 }

@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"strings"
 	"syscall"
 	"testing"
@@ -165,6 +166,15 @@ func TestDaemonMemoryChild(t *testing.T) {
 	if os.Getenv(daemonChildEnv) != "1" {
 		t.Skip("only run as the benchmark subprocess")
 	}
+	var profiles string
+	if root := os.Getenv("WEBD_BENCH_HEAP_DIR"); root != "" {
+		dir, err := os.MkdirTemp(root, "webd-daemon-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		profiles = dir
+		t.Logf("daemon heap profiles: %s", dir)
+	}
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGUSR1)
 	defer signal.Stop(signals)
@@ -186,6 +196,9 @@ func TestDaemonMemoryChild(t *testing.T) {
 				var stats runtime.MemStats
 				runtime.ReadMemStats(&stats)
 				rss, err := daemonRSSBytes()
+				if err == nil && profiles != "" {
+					err = writeDaemonHeapProfile(profiles, sequence)
+				}
 				if err != nil {
 					logger.Printf("daemon memory %d: error: %v", sequence, err)
 					return
@@ -195,6 +208,19 @@ func TestDaemonMemoryChild(t *testing.T) {
 		}
 	}()
 	runDaemonIntegrationChild(t)
+}
+
+func writeDaemonHeapProfile(dir string, sequence int) error {
+	path := filepath.Join(dir, fmt.Sprintf("heap-%d.pb.gz", sequence))
+	//nolint:gosec // G304: the benchmark writes a numbered file inside its private MkdirTemp directory.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create daemon heap profile: %w", err)
+	}
+	if err := errors.Join(pprof.WriteHeapProfile(file), file.Close()); err != nil {
+		return fmt.Errorf("write daemon heap profile: %w", err)
+	}
+	return nil
 }
 
 func daemonRSSBytes() (uint64, error) {

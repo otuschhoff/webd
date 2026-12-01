@@ -91,6 +91,7 @@ func TestRouterRejectionResponsesAndLogs(t *testing.T) {
 				"X-Content-Type-Options": {"nosniff"},
 				"Content-Encoding":       {"gzip"},
 			}
+
 			if w.Code != tt.status || w.Body.String() != tt.body || !reflect.DeepEqual(w.Header(), wantHeader) {
 				t.Fatalf("rejection response = %d, %q, %v", w.Code, w.Body, w.Header())
 			}
@@ -102,5 +103,25 @@ func TestRouterRejectionResponsesAndLogs(t *testing.T) {
 				t.Errorf("unexpected access log: %q", got)
 			}
 		})
+	}
+}
+
+func TestRejectionHeadersAreIndependent(t *testing.T) {
+	t.Parallel()
+	first, second := httptest.NewRecorder(), httptest.NewRecorder()
+	handleNotFoundRequest(first)
+	handleNotFoundRequest(second)
+
+	first.Header().Add("Content-Type", "extra")
+	if got := first.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("appending to Content-Type changed X-Content-Type-Options to %q", got)
+	}
+	options := first.Header().Values("X-Content-Type-Options")
+	if len(options) != 1 {
+		t.Fatalf("X-Content-Type-Options = %q, want one value", options)
+	}
+	options[0] = "changed"
+	if got := second.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("mutating one response changed a second response's header to %q", got)
 	}
 }
