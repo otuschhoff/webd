@@ -211,7 +211,7 @@ func BenchmarkBuildAccessLogLine(b *testing.B) {
 	start := time.Date(2026, 4, 28, 12, 34, 56, 0, time.UTC)
 	ip := "203.0.113.9"
 	method := "GET"
-	uri := "/apps/demo/api/v1/items?foo=bar"
+	u := &url.URL{Path: "/apps/demo/api/v1/items", RawQuery: "foo=bar"}
 	status := 200
 	size := 12345
 	durationMs := int64(17)
@@ -221,7 +221,7 @@ func BenchmarkBuildAccessLogLine(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = buildAccessLogLine(start, ip, method, uri, status, size, durationMs, userAgent)
+			_ = buildAccessLogLine(start, ip, method, accessLogURI(u), status, size, durationMs, userAgent)
 		}
 	})
 
@@ -234,7 +234,7 @@ func BenchmarkBuildAccessLogLine(b *testing.B) {
 				start.UTC().Format(time.RFC3339),
 				ip,
 				method,
-				uri,
+				u.RequestURI(),
 				status,
 				size,
 				durationMs,
@@ -315,7 +315,7 @@ func BenchmarkAccessLogMiddleware(b *testing.B) {
 				start,
 				handleRequestRemoteIP(req),
 				req.Method,
-				req.URL.RequestURI(),
+				accessLogURI(req.URL),
 				rec.status,
 				rec.size,
 				time.Since(start).Milliseconds(),

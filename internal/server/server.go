@@ -1005,9 +1005,9 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		if isWebSocketUpgrade(r) {
-			ip, uri, agent := handleRequestRemoteIP(r), r.URL.RequestURI(), r.UserAgent()
+			ip, uri, agent := handleRequestRemoteIP(r), accessLogURI(r.URL), r.UserAgent()
 			var line strings.Builder
-			line.Grow(len(ip) + len(r.Method) + len(uri) + len(agent) + 52)
+			line.Grow(len(ip) + len(r.Method) + uri.len() + len(agent) + 52)
 			writeAccessLogPrefix(&line, start, ip, r.Method, uri)
 			line.WriteString(" s=ws_start a=")
 			writeLogQuote(&line, agent)
@@ -1033,7 +1033,7 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 			start,
 			handleRequestRemoteIP(r),
 			r.Method,
-			r.URL.RequestURI(),
+			accessLogURI(r.URL),
 			rec.status,
 			rec.size,
 			dur.Milliseconds(),
@@ -1043,7 +1043,30 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 	})
 }
 
-func writeAccessLogPrefix(line *strings.Builder, start time.Time, ip, method, uri string) {
+type logURI struct {
+	path, query string
+	hasQuery    bool
+}
+
+func accessLogURI(u *url.URL) logURI {
+	if u.Opaque != "" {
+		return logURI{path: u.RequestURI()}
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	return logURI{path: path, query: u.RawQuery, hasQuery: u.ForceQuery || u.RawQuery != ""}
+}
+
+func (u logURI) len() int {
+	if u.hasQuery {
+		return len(u.path) + 1 + len(u.query)
+	}
+	return len(u.path)
+}
+
+func writeAccessLogPrefix(line *strings.Builder, start time.Time, ip, method string, uri logURI) {
 	var timestamp [len(time.RFC3339)]byte
 	line.WriteString("t=")
 	line.Write(start.UTC().AppendFormat(timestamp[:0], time.RFC3339))
@@ -1052,12 +1075,16 @@ func writeAccessLogPrefix(line *strings.Builder, start time.Time, ip, method, ur
 	line.WriteString(" x=")
 	line.WriteString(method)
 	line.WriteString(" u=")
-	line.WriteString(uri)
+	line.WriteString(uri.path)
+	if uri.hasQuery {
+		line.WriteByte('?')
+		line.WriteString(uri.query)
+	}
 }
 
-func buildAccessLogLine(start time.Time, ip, method, uri string, status, size int, durationMs int64, userAgent string) string {
+func buildAccessLogLine(start time.Time, ip, method string, uri logURI, status, size int, durationMs int64, userAgent string) string {
 	var line strings.Builder
-	line.Grow(len(ip) + len(method) + len(uri) + len(userAgent) + 64)
+	line.Grow(len(ip) + len(method) + uri.len() + len(userAgent) + 64)
 	writeAccessLogPrefix(&line, start, ip, method, uri)
 	var numbers [72]byte // Three 3-byte labels and up to 20 decimal bytes per int64.
 	out := strconv.AppendInt(append(numbers[:0], " c="...), int64(status), 10)

@@ -8,9 +8,36 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestAccessLogURIMatchesURLRequestURI(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		url  url.URL
+	}{
+		{name: "empty"},
+		{name: "asterisk", url: url.URL{Path: "*"}},
+		{name: "escaped", url: url.URL{Path: "/a/b", RawPath: "/a%2fb", RawQuery: "q=%2B"}},
+		{name: "invalid_raw_path", url: url.URL{Path: "/a b", RawPath: "/bad", ForceQuery: true}},
+		{name: "opaque", url: url.URL{Scheme: "https", Opaque: "//example.com/a", RawQuery: "q=1"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var line strings.Builder
+			uri := accessLogURI(&tt.url)
+			writeAccessLogPrefix(&line, time.Time{}, "127.0.0.1", "GET", uri)
+			_, got, ok := strings.Cut(line.String(), " u=")
+			if want := tt.url.RequestURI(); !ok || got != want || uri.len() != len(want) {
+				t.Fatalf("logged URI = %q (length %d), want %q", got, uri.len(), want)
+			}
+		})
+	}
+}
 
 func TestAccessLogRecordsFirstFinalStatus(t *testing.T) {
 	t.Parallel()

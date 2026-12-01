@@ -30,6 +30,7 @@ func BenchmarkProxyResponse(b *testing.B) {
 		rewrite, unknownLen bool
 	}{
 		{name: "copy", size: 64 << 10},
+		{name: "copy_2MiB", size: 2 << 20},
 		{name: "tiny_html", size: 256, rewrite: true},
 		{name: "small_html", size: 4 << 10, rewrite: true},
 		{name: "small_html_unknown", size: 4 << 10, rewrite: true, unknownLen: true},

@@ -482,6 +482,57 @@ not syslog. The WebSocket snapshot includes both loopback peers, is taken
 after a GC while all tunnels are parked, and is followed by a frame exchange.
 It measures live heap, not peak RSS, stack memory, or bulk WebSocket throughput.
 
+### Go 1.26 proxy workload follow-up
+
+Linux/arm64 Go 1.26.0, Apple M1 Max; medians of eight alternating runs per
+variant. The access logger now appends escaped path and query directly into
+the record rather than allocating a combined URI. Opaque targets still use
+`URL.RequestURI`; parity tests cover escaped paths, a forced empty query,
+fallback escaping, and special request targets. No records are suppressed.
+
+| Rejection | In-process sink: B/op before → after | Local syslog: B/op before → after |
+|---|---:|---:|
+| 404 | 232 → 208 | 416 → 392 |
+| 403 | 280 → 256 | 648 → 624 |
+
+Each rejection saved one allocation with either sink. The syslog fixture uses
+the standard library writer and a draining Unix datagram socket, not the
+production journal. System calls were the largest flat CPU sample bucket;
+there was no statistically clear syslog latency change.
+
+| Tunnel fallback buffer | Live heap / idle tunnel | 64 B echo | 256 KiB echo round trip |
+|---|---:|---:|---:|
+| 16 KiB (kept) | 78.26 KiB | 7.190 µs | 311.9 µs |
+| 8 KiB | 62.31 KiB | 7.127 µs | 357.9 µs (+15%) |
+| 4 KiB | 54.25 KiB | 7.169 µs | 429.1 µs (+38%) |
+
+The smaller tunnel buffers also increased allocations during bulk transfers.
+The separate 8 KiB HTTP response pool experiment saved 2–3% allocated bytes
+for 64 KiB and 2 MiB responses without reducing allocation count, and slowed
+the 64 KiB transfer by 3.3%, so the 32 KiB pool was kept.
+
+The mixed fixture holds 64 TLS WebSockets open while sending 80 parsed 404s,
+14 allow-list 403s, five 512 B requests, and one 8 MiB upload. In all eight
+final runs, the six successful proxied requests across two routes used one
+ordinary upstream connection; the first request after a route reload opened
+one replacement. All 64 existing tunnels still echoed a frame after reload.
+This does not justify changing pool limits or retaining transports across
+reloads. Upload buffering and deadlines are unchanged.
+
+To reproduce, build with `CGO_ENABLED=0 go test -c ./internal/server`, then
+alternate binaries under the same toolchain and machine:
+
+```sh
+./server.test -test.run '^$' -test.bench 'RejectedRequest|ActiveTunnel' -test.benchmem -test.benchtime 225ms
+./server.test -test.run '^$' -test.bench 'IdleWebSockets|MixedProxy' -test.benchtime 1x
+./server.test -test.run '^$' -test.bench 'ProxyResponse/(copy|copy_2MiB)$' -test.benchmem -test.benchtime 225ms
+```
+
+For buffer comparisons, change only the fallback allocation in
+`internal/server/tunnel.go` or `proxyBufferSize` in `internal/server/server.go`
+between builds. The live-heap samples include both loopback peers; they are
+not daemon-only RSS, stack usage, or production frame p99 measurements.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

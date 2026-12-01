@@ -3,11 +3,16 @@ package server
 import (
 	"bufio"
 	"crypto/tls"
+	"encoding/json"
+	"errors"
 	"io"
 	"log"
+	"log/syslog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -16,11 +21,52 @@ import (
 )
 
 func BenchmarkRejectedRequest(b *testing.B) {
+	benchmarkRejectedRequest(b, log.New(countingLogSink{}, "", 0))
+}
+
+func BenchmarkRejectedRequestSyslog(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "log")
+	sink, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var buf [8192]byte
+		for {
+			if _, readErr := sink.Read(buf[:]); readErr != nil {
+				if !errors.Is(readErr, net.ErrClosed) {
+					b.Error(readErr)
+				}
+				return
+			}
+		}
+	}()
+	b.Cleanup(func() {
+		if closeErr := sink.Close(); closeErr != nil {
+			b.Error(closeErr)
+		}
+		<-done
+	})
+	writer, err := syslog.Dial("unixgram", path, syslog.LOG_DAEMON|syslog.LOG_INFO, "webd-bench")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() {
+		if closeErr := writer.Close(); closeErr != nil {
+			b.Error(closeErr)
+		}
+	})
+	benchmarkRejectedRequest(b, log.New(writer, "", 0))
+}
+
+func benchmarkRejectedRequest(b *testing.B, logger *log.Logger) {
+	b.Helper()
 	var active atomic.Pointer[routeSet]
 	active.Store(newRouteSet([]routeProxy{{
 		prefix: "/private", allowedIPv4Ranges: []IPv4Range{{Start: 1, End: 1}},
 	}}))
-	logger := log.New(countingLogSink{}, "", 0)
 	handler := accessLogMiddleware(newRequestRouter(&active, logger, ":443"), logger, nil)
 	for _, tt := range []struct {
 		name, path string
@@ -119,13 +165,105 @@ func BenchmarkLoggedProxy(b *testing.B) {
 
 // Run with -benchtime=1x. The live heap delta includes both loopback peers.
 func BenchmarkIdleWebSockets(b *testing.B) {
-	const tunnels = 64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if err := exchangeWebSocketFrame(w); err != nil {
 			b.Error(err)
 		}
 	}))
 	b.Cleanup(upstream.Close)
+	benchmarkIdleWebSockets(b, upstream, false)
+}
+
+// Run with -benchtime=1x. One batch runs while the WebSockets remain parked.
+func BenchmarkMixedProxy(b *testing.B) {
+	var accepted atomic.Uint64
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case isWebSocketUpgrade(r):
+			if err := exchangeWebSocketFrame(w); err != nil {
+				b.Error(err)
+			}
+		case r.Method == http.MethodPost:
+			if n, err := io.Copy(io.Discard, r.Body); err != nil || n != 8<<20 {
+				b.Errorf("upstream read %d bytes: %v", n, err)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			if _, err := io.WriteString(w, strings.Repeat("x", 512)); err != nil {
+				b.Error(err)
+			}
+		}
+	}))
+	upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepted.Add(1)
+		}
+	}
+	upstream.Start()
+	b.Cleanup(upstream.Close)
+	benchmarkIdleWebSockets(b, upstream, true)
+	b.ReportMetric(float64(accepted.Load())/float64(b.N), "upstream-conns/batch")
+}
+
+// BenchmarkActiveTunnel times exchanges over a real upgrade. The proxy treats
+// the upgraded byte stream as opaque, so the echo fixture need not parse frames.
+func BenchmarkActiveTunnel(b *testing.B) {
+	for _, size := range []int{64, 256 << 10} {
+		name := "small"
+		if size > 64 {
+			name = "bulk"
+		}
+		b.Run(name, func(b *testing.B) { benchmarkActiveTunnel(b, size) })
+	}
+}
+
+func benchmarkActiveTunnel(b *testing.B, size int) {
+	b.Helper()
+	done := make(chan error, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+			done <- err
+			return
+		}
+		if err = rw.Flush(); err != nil {
+			done <- err
+			return
+		}
+		data := make([]byte, size)
+		for {
+			if _, err = io.ReadFull(rw, data); err != nil {
+				if errors.Is(err, io.EOF) {
+					err = nil
+				}
+				done <- err
+				return
+			}
+			if _, err = conn.Write(data); err != nil {
+				done <- err
+				return
+			}
+		}
+	}))
+	b.Cleanup(upstream.Close)
+	benchmarkTunnelExchange(b, upstream, size)
+	select {
+	case err := <-done:
+		if err != nil {
+			b.Fatal(err)
+		}
+	case <-time.After(localTestTimeout):
+		b.Fatal("upstream did not finish")
+	}
+}
+
+func benchmarkTunnelExchange(b *testing.B, upstream *httptest.Server, size int) {
+	b.Helper()
 	addr, ok := upstream.Listener.Addr().(*net.TCPAddr)
 	if !ok {
 		b.Fatal("upstream is not TCP")
@@ -140,8 +278,80 @@ func BenchmarkIdleWebSockets(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { closeRouteProxies(routes) })
+	front := httptest.NewTLSServer(accessLogMiddleware(routes[0].websocketProxy, logger, &tunnelSet{}))
+	b.Cleanup(front.Close)
+	transport, ok := front.Client().Transport.(*http.Transport)
+	if !ok {
+		b.Fatal("frontend client is not using an HTTP transport")
+	}
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: localTestTimeout},
+		"tcp", front.Listener.Addr().String(), transport.TLSClientConfig)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err = io.WriteString(conn, websocketRequest); err != nil {
+		b.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err = resp.Body.Close(); err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		b.Fatalf("upgrade status=%d, close=%v", resp.StatusCode, err)
+	}
+	payload := []byte(strings.Repeat("x", size))
+	echo := make([]byte, size)
+	b.SetBytes(int64(size) * 2)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err = conn.Write(payload); err != nil {
+			b.Fatal(err)
+		}
+		if _, err = io.ReadFull(reader, echo); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if string(echo) != string(payload) {
+		b.Fatal("echo differs from payload")
+	}
+}
+
+func benchmarkIdleWebSockets(b *testing.B, upstream *httptest.Server, mixed bool) {
+	b.Helper()
+	const tunnels = 64
+	addr, ok := upstream.Listener.Addr().(*net.TCPAddr)
+	if !ok {
+		b.Fatal("upstream is not TCP")
+	}
+	ip := addr.IP.String()
+	handler := &Handler{Protocol: "http", Hostname: ip, Port: addr.Port, IPv4Addresses: []string{ip}}
+	logger := log.New(countingLogSink{}, "", 0)
+	cfg := &Config{Routes: []Route{{Path: "/", Handler: handler, WebsocketHandler: handler}}}
+	var reloadPath string
+	if mixed {
+		cfg.Routes[0].Path = "/app"
+		cfg.Routes = append(cfg.Routes,
+			Route{Path: "/alias", Handler: handler},
+			Route{Path: "/private", Handler: handler, AllowedIPv4Ranges: []IPv4Range{{Start: 1, End: 1}}},
+		)
+		reloadPath = filepath.Join(b.TempDir(), "runtime.json")
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(reloadPath, data, 0o600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	routes, err := buildRouteProxies(cfg, logger)
+	if err != nil {
+		b.Fatal(err)
+	}
 	var active atomic.Pointer[routeSet]
 	active.Store(newRouteSet(routes))
+	b.Cleanup(func() { closeRouteProxies(active.Load().routes) })
 	tracked := &tunnelSet{}
 	front := httptest.NewTLSServer(accessLogMiddleware(newRequestRouter(&active, logger, ":443"), logger, tracked))
 	b.Cleanup(front.Close)
@@ -167,7 +377,11 @@ func BenchmarkIdleWebSockets(b *testing.B) {
 			if err := conn.SetDeadline(time.Now().Add(localTestTimeout)); err != nil {
 				b.Fatal(err)
 			}
-			if _, err := io.WriteString(conn, websocketRequest); err != nil {
+			request := websocketRequest
+			if mixed {
+				request = strings.Replace(request, "GET / ", "GET /app ", 1)
+			}
+			if _, err := io.WriteString(conn, request); err != nil {
 				b.Fatal(err)
 			}
 			reader := bufio.NewReader(conn)
@@ -184,6 +398,13 @@ func BenchmarkIdleWebSockets(b *testing.B) {
 		time.Sleep(50 * time.Millisecond)
 		runtime.GC()
 		runtime.ReadMemStats(&during)
+		if mixed {
+			benchmarkMixedRequests(b, front)
+			if err := reloadRoutes(reloadPath, &active, logger); err != nil {
+				b.Fatal(err)
+			}
+			benchmarkProxyRequest(b, front, http.MethodGet, "/app/item", "", http.StatusOK)
+		}
 		for _, client := range clients {
 			if _, err := client.conn.Write([]byte{0x81, 0x81, 1, 2, 3, 4, 'x' ^ 1}); err != nil {
 				b.Fatal(err)
@@ -197,5 +418,46 @@ func BenchmarkIdleWebSockets(b *testing.B) {
 			}
 		}
 		b.ReportMetric((float64(during.HeapAlloc)-float64(before.HeapAlloc))/tunnels, "live-B/tunnel")
+	}
+}
+
+func benchmarkMixedRequests(b *testing.B, front *httptest.Server) {
+	b.Helper()
+	payload := strings.Repeat("x", 8<<20)
+	start := time.Now()
+	for i := range 100 {
+		path, status := "/missing?q=1", http.StatusNotFound
+		method, body := http.MethodGet, ""
+		switch {
+		case i == 50:
+			path, status = "/app/upload", http.StatusNoContent
+			method, body = http.MethodPost, payload
+		case i%20 == 0:
+			path, status = "/alias/item", http.StatusOK
+		case i%5 == 0:
+			path, status = "/private?q=1", http.StatusForbidden
+		}
+		benchmarkProxyRequest(b, front, method, path, body, status)
+	}
+	b.ReportMetric(float64(time.Since(start).Nanoseconds()), "mixed-ns/batch")
+}
+
+func benchmarkProxyRequest(b *testing.B, front *httptest.Server, method, path, body string, status int) {
+	b.Helper()
+	req, err := http.NewRequestWithContext(b.Context(), method, front.URL+path, strings.NewReader(body))
+	if err != nil {
+		b.Fatal(err)
+	}
+	resp, err := front.Client().Do(req)
+	if err != nil {
+		b.Fatal(err)
+	}
+	n, readErr := io.Copy(io.Discard, resp.Body)
+	closeErr := resp.Body.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		b.Fatal(err)
+	}
+	if resp.StatusCode != status || (status == http.StatusOK && n != 512) {
+		b.Fatalf("%s %s: got status=%d body=%d, want status=%d", method, path, resp.StatusCode, n, status)
 	}
 }
