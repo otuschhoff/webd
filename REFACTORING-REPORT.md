@@ -558,6 +558,27 @@ were inconclusive. To reproduce, compile both revisions with Go 1.26.0 and
 ./server.test -test.run '^$' -test.bench '^BenchmarkRejectedRequest(Syslog)?$' -test.benchmem -test.benchtime 225ms
 ```
 
+### Denial log formatting experiment (not adopted)
+
+Replacing the 403 diagnostic's `log.Printf` with `strconv.AppendQuote` into
+a stack buffer and `log.Output` preserved the exact log line, but allocated
+more bytes. The byte-to-string conversion materialized a full message where
+`log.Printf` formats into a reusable buffer. The original formatter remains
+in production. The quoting regression test covers control characters, UTF-8,
+invalid bytes, and long paths.
+
+Linux/arm64 Go 1.26.0 (`CGO_ENABLED=0`), Apple M1 Max, ten alternating samples
+against `4f37c90`, using the rejection benchmark command above:
+
+| 403 fixture | B/op baseline → candidate | Allocations/op baseline → candidate |
+|---|---:|---:|
+| In-process sink | 240 → 304 (+27%) | 7 → 5 |
+| Local Unix syslog | 608 → 672 (+11%) | 19 → 17 |
+
+The in-process 403 was about 10% faster (`p=0.019`), but local syslog timing
+did not show a clear change (`p=0.853`). The unchanged 404 path served as a
+control. Fewer allocation calls did not justify the extra bytes per 403.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

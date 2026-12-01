@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,46 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+func TestForbiddenDiagnosticQuoting(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, path, routePrefix, clientIP string
+	}{
+		{name: "empty"},
+		{
+			name: "quoted and non-ASCII",
+			path: "/private/\"\\\r\n\t\u2028\u4e16\xff", routePrefix: "/private/\"\\\u4e16", clientIP: "2001:db8::1",
+		},
+		{
+			name: "long path", path: "/private/" + strings.Repeat("\\\x00", 256), routePrefix: "/private",
+			clientIP: "203.0.113.9",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var diagnostic bytes.Buffer
+			req := httptest.NewRequest(http.MethodGet, "https://frontend.example/", nil)
+			req.URL.Path = tt.path
+			handleForbiddenRequest(
+				httptest.NewRecorder(),
+				req,
+				tt.routePrefix,
+				tt.clientIP,
+				log.New(&diagnostic, "webd: ", 0),
+			)
+			want := fmt.Sprintf(
+				"webd: access_denied path=%q route_prefix=%q client_ip=%q reason=client_ip_not_allowed\n",
+				tt.path,
+				tt.routePrefix,
+				tt.clientIP,
+			)
+			if got := diagnostic.String(); got != want {
+				t.Errorf("diagnostic = %q, want %q", got, want)
+			}
+		})
+	}
+}
 
 func TestRouterRejectionResponsesAndLogs(t *testing.T) {
 	t.Parallel()
