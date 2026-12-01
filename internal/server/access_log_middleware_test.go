@@ -4,15 +4,40 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestAccessLogLineFormatting(t *testing.T) {
+	t.Parallel()
+	start := time.Date(2026, 4, 28, 12, 34, 56, 0, time.FixedZone("west", -3600))
+	for _, tt := range []struct{ name, agent string }{
+		{name: "empty"},
+		{name: "ordinary", agent: "benchmark-agent"},
+		{name: "escaped", agent: "\"\\\r\n\u2028\u4e16\xff"},
+		{name: "long", agent: strings.Repeat("\"\\\xff", 1024)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			u := &url.URL{Path: "/a/b", RawPath: "/a%2fb", ForceQuery: true}
+			got := buildAccessLogLine(start, "::1", "GET", accessLogURI(u), 403, 10, 123, tt.agent)
+			want := fmt.Sprintf("t=%s i=::1 x=GET u=%s c=403 b=10 d=123 a=%s",
+				start.UTC().Format(time.RFC3339), u.RequestURI(), strconv.Quote(tt.agent))
+			if got != want {
+				t.Fatalf("log line = %q, want %q", got, want)
+			}
+		})
+	}
+}
 
 func TestAccessLogURIMatchesURLRequestURI(t *testing.T) {
 	t.Parallel()
@@ -28,12 +53,10 @@ func TestAccessLogURIMatchesURLRequestURI(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var line strings.Builder
 			uri := accessLogURI(&tt.url)
-			writeAccessLogPrefix(&line, time.Time{}, "127.0.0.1", "GET", uri)
-			_, got, ok := strings.Cut(line.String(), " u=")
-			if want := tt.url.RequestURI(); !ok || got != want || uri.len() != len(want) {
-				t.Fatalf("logged URI = %q (length %d), want %q", got, uri.len(), want)
+			line := buildAccessLogLine(time.Time{}, "127.0.0.1", "GET", uri, 200, 1, 0, "")
+			if want := tt.url.RequestURI(); !strings.Contains(line, " u="+want+" c=200 ") || uri.len() != len(want) {
+				t.Fatalf("log = %q (URI length %d), want URI %q", line, uri.len(), want)
 			}
 		})
 	}
@@ -121,6 +144,62 @@ func TestRecorderControllersReportUnsupportedOperations(t *testing.T) {
 	}
 	if rec.status != 0 {
 		t.Fatalf("unsupported flush set status %d", rec.status)
+	}
+}
+
+type accessLogHijackWriter struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+func (w accessLogHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, nil, nil
+}
+
+func TestAccessLogReleasesHijackedTunnelOnPanic(t *testing.T) {
+	t.Parallel()
+
+	conn, peer := net.Pipe()
+	t.Cleanup(func() { _ = conn.Close() })
+	t.Cleanup(func() { _ = peer.Close() })
+	var out bytes.Buffer
+	tunnels := &tunnelSet{}
+	h := accessLogMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/panic" {
+			upgraded, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = upgraded.Close() }()
+			panic(http.ErrAbortHandler)
+		}
+		if _, err := io.WriteString(w, "ok"); err != nil {
+			t.Fatal(err)
+		}
+	}), log.New(&out, "", 0), tunnels)
+
+	func() {
+		defer func() {
+			got := recover()
+			if err, ok := got.(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
+				t.Fatalf("panic = %v, want %v", got, http.ErrAbortHandler)
+			}
+		}()
+		h.ServeHTTP(accessLogHijackWriter{httptest.NewRecorder(), conn}, httptest.NewRequest(http.MethodGet, "/panic", nil))
+	}()
+	if len(tunnels.connections) != 0 || out.Len() != 0 {
+		t.Fatalf("after panic: %d tracked tunnels, log = %q", len(tunnels.connections), out.String())
+	}
+
+	for range 2 {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ok", nil))
+		if w.Code != http.StatusOK || w.Body.String() != "ok" {
+			t.Fatalf("response after panic = %d %q", w.Code, w.Body.String())
+		}
+	}
+	if got := strings.Count(out.String(), " u=/ok c=200 b=2 "); got != 2 {
+		t.Fatalf("expected two independent completion records, got %q", out.String())
 	}
 }
 

@@ -21,7 +21,11 @@ import (
 )
 
 func BenchmarkRejectedRequest(b *testing.B) {
-	benchmarkRejectedRequest(b, log.New(countingLogSink{}, "", 0))
+	benchmarkRejectedRequest(b, log.New(countingLogSink{}, "", 0), false)
+}
+
+func BenchmarkRejectedRequestParallel(b *testing.B) {
+	benchmarkRejectedRequest(b, log.New(countingLogSink{}, "", 0), true)
 }
 
 func BenchmarkRejectedRequestSyslog(b *testing.B) {
@@ -58,10 +62,10 @@ func BenchmarkRejectedRequestSyslog(b *testing.B) {
 			b.Error(closeErr)
 		}
 	})
-	benchmarkRejectedRequest(b, log.New(writer, "", 0))
+	benchmarkRejectedRequest(b, log.New(writer, "", 0), false)
 }
 
-func benchmarkRejectedRequest(b *testing.B, logger *log.Logger) {
+func benchmarkRejectedRequest(b *testing.B, logger *log.Logger, parallel bool) {
 	b.Helper()
 	var active atomic.Pointer[routeSet]
 	active.Store(newRouteSet([]routeProxy{{
@@ -78,14 +82,45 @@ func benchmarkRejectedRequest(b *testing.B, logger *log.Logger) {
 		b.Run(tt.name, func(b *testing.B) {
 			req := httptest.NewRequest(http.MethodGet, "https://frontend.example"+tt.path, nil)
 			req.Header.Set("User-Agent", "benchmark-agent")
-			w := &heapBenchmarkWriter{header: make(http.Header)}
 			b.ReportAllocs()
+			if parallel {
+				b.RunParallel(func(pb *testing.PB) {
+					w := &heapBenchmarkWriter{header: make(http.Header)}
+					for pb.Next() {
+						w.reset()
+						handler.ServeHTTP(w, req)
+						if w.status != tt.status {
+							b.Errorf("status = %d, want %d", w.status, tt.status)
+							return
+						}
+					}
+				})
+				return
+			}
+			w := &heapBenchmarkWriter{header: make(http.Header)}
 			for b.Loop() {
 				w.reset()
 				handler.ServeHTTP(w, req)
 				if w.status != tt.status {
 					b.Fatalf("status = %d, want %d", w.status, tt.status)
 				}
+			}
+		})
+	}
+}
+
+func BenchmarkAccessLogAgent(b *testing.B) {
+	for _, tt := range []struct{ name, agent string }{
+		{name: "ordinary", agent: "benchmark-agent"},
+		{name: "long_ascii", agent: strings.Repeat("x", 1024)},
+		{name: "long_escaped", agent: strings.Repeat("\"\\\xff", 342)},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			start := time.Date(2026, 4, 28, 12, 34, 56, 0, time.UTC)
+			uri := logURI{path: "/missing", query: "from=test", hasQuery: true}
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = buildAccessLogLine(start, "203.0.113.9", "GET", uri, 404, 19, 0, tt.agent)
 			}
 		})
 	}

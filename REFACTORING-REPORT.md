@@ -666,6 +666,50 @@ Neither local syslog fixture showed a clear timing change. The deployed logging
 sink was not available for profiling; no changes were made to syslog or audit
 event delivery.
 
+#### Access-log line sizing and recorder reuse
+
+Both access record types now reserve the line from the actual formatted field
+lengths, including agent quoting, without a second quoting pass. The middleware
+also reuses response recorders after the handler has returned and completion
+logging and tunnel cleanup have finished. The deferred cleanup also runs on
+panic and clears request and connection references before returning a recorder
+to the pool. Upgrade copies operate on the hijacked connection, not the
+recorder; reverse-proxy delayed flushing is stopped before the handler returns.
+This reduces request allocation churn, not the live heap held by open tunnels.
+
+In nine interleaved samples, sizing alone saved 16 B per parsed rejection with
+no change in allocation count. In a separate ten-sample rotation, recorder reuse
+alone saved 48 B and one allocation per rejection. Combined results against
+`258dc98` (Linux/arm64, Apple M1 Max host, Go 1.26.0, cgo disabled, 10 logical
+CPUs exposed to the container):
+
+| Fixture | B/op before → after | Allocations/op before → after |
+|---|---:|---:|
+| 404, in-process sink (serial and parallel) | 192 → 128 | 3 → 2 |
+| 403, in-process sink (serial and parallel) | 240 → 176 | 6 → 5 |
+| 404, local Unix syslog | 376 → 312 | 9 → 8 |
+| 403, local Unix syslog | 608 → 544 | 18 → 17 |
+| Formatter, long escaped agent | 12.00 → 10.88 KiB | 6 → 5 |
+
+Combined parallel in-process timings improved by 15.18% for 404 (`p=0.002`)
+and 8.21% for 403 (`p<0.001`). Local syslog 404 improved by 3.29% (`p<0.001`);
+403 had no clear change (`p=0.063`). Small forwarded responses and 256 KiB and
+8 MiB uploads each saved one allocation, with no clear timing change. Neither
+active WebSocket echo size showed a clear timing change. The deployed logging
+sink was not available, so these syslog numbers describe the local datagram
+fixture only. No sink, audit delivery, or WebSocket deadline settings changed.
+
+For comparison, build a test binary per revision with the same benchmark
+fixtures and Go toolchain; rotate the binaries serially for ten samples each
+and compare their outputs with `benchstat`:
+
+```sh
+CGO_ENABLED=0 go test -c -o /tmp/webd-log-bench ./internal/server
+/tmp/webd-log-bench -test.run '^$' \
+  -test.bench '^(BenchmarkRejectedRequest(Syslog|Parallel)?|BenchmarkAccessLogAgent|BenchmarkLoggedProxy|BenchmarkActiveTunnel)$' \
+  -test.benchmem -test.benchtime 150ms
+```
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

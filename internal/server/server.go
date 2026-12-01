@@ -1002,22 +1002,26 @@ func (r flushStatusRecorder) Flush() {
 }
 
 func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelSet) http.Handler {
+	var recorders sync.Pool
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		if isWebSocketUpgrade(r) {
 			ip, uri, agent := handleRequestRemoteIP(r), accessLogURI(r.URL), r.UserAgent()
-			var line strings.Builder
-			line.Grow(len(ip) + len(r.Method) + uri.len() + len(agent) + 52)
-			writeAccessLogPrefix(&line, start, ip, r.Method, uri)
-			line.WriteString(" s=ws_start a=")
-			writeLogQuote(&line, agent)
-			_ = logger.Output(2, line.String()) // Like Print, access logging does not fail requests.
+			line := formatAccessLogLine(start, ip, r.Method, uri, []byte(" s=ws_start a="), agent)
+			_ = logger.Output(2, line) // Like Print, access logging does not fail requests.
 		}
-		rec := &statusRecorder{ResponseWriter: w, tunnels: tunnels}
+		rec, ok := recorders.Get().(*statusRecorder)
+		if !ok {
+			rec = new(statusRecorder)
+		}
+		*rec = statusRecorder{ResponseWriter: w, tunnels: tunnels}
 		defer func() {
 			if rec.tunnel != nil {
 				tunnels.release(rec.tunnel)
 			}
+			// Keep no request or connection references in idle recorders.
+			*rec = statusRecorder{}
+			recorders.Put(rec)
 		}()
 		var writer http.ResponseWriter = rec
 		if _, ok := w.(http.Flusher); ok {
@@ -1066,10 +1070,24 @@ func (u logURI) len() int {
 	return len(u.path)
 }
 
-func writeAccessLogPrefix(line *strings.Builder, start time.Time, ip, method string, uri logURI) {
+func buildAccessLogLine(start time.Time, ip, method string, uri logURI, status, size int, durationMs int64, userAgent string) string {
+	var numbers [72]byte // Four 3-byte labels and up to 20 decimal bytes per int64.
+	out := strconv.AppendInt(append(numbers[:0], " c="...), int64(status), 10)
+	out = strconv.AppendInt(append(out, " b="...), int64(size), 10)
+	out = strconv.AppendInt(append(out, " d="...), durationMs, 10)
+	return formatAccessLogLine(start, ip, method, uri, append(out, " a="...), userAgent)
+}
+
+func formatAccessLogLine(start time.Time, ip, method string, uri logURI, suffix []byte, userAgent string) string {
 	var timestamp [len(time.RFC3339)]byte
+	stamp := start.UTC().AppendFormat(timestamp[:0], time.RFC3339)
+	var quote [256]byte
+	agent := strconv.AppendQuote(quote[:0], userAgent)
+	var line strings.Builder
+	const prefixLabels = len("t= i= x= u=")
+	line.Grow(prefixLabels + len(stamp) + len(ip) + len(method) + uri.len() + len(suffix) + len(agent))
 	line.WriteString("t=")
-	line.Write(start.UTC().AppendFormat(timestamp[:0], time.RFC3339))
+	line.Write(stamp)
 	line.WriteString(" i=")
 	line.WriteString(ip)
 	line.WriteString(" x=")
@@ -1080,23 +1098,7 @@ func writeAccessLogPrefix(line *strings.Builder, start time.Time, ip, method str
 		line.WriteByte('?')
 		line.WriteString(uri.query)
 	}
-}
-
-func buildAccessLogLine(start time.Time, ip, method string, uri logURI, status, size int, durationMs int64, userAgent string) string {
-	var line strings.Builder
-	line.Grow(len(ip) + len(method) + uri.len() + len(userAgent) + 64)
-	writeAccessLogPrefix(&line, start, ip, method, uri)
-	var numbers [72]byte // Three 3-byte labels and up to 20 decimal bytes per int64.
-	out := strconv.AppendInt(append(numbers[:0], " c="...), int64(status), 10)
-	out = strconv.AppendInt(append(out, " b="...), int64(size), 10)
-	out = strconv.AppendInt(append(out, " d="...), durationMs, 10)
-	line.Write(out)
-	line.WriteString(" a=")
-	writeLogQuote(&line, userAgent)
+	line.Write(suffix)
+	line.Write(agent)
 	return line.String()
-}
-
-func writeLogQuote(line *strings.Builder, value string) {
-	var buf [256]byte
-	line.Write(strconv.AppendQuote(buf[:0], value))
 }
