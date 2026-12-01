@@ -579,6 +579,41 @@ The in-process 403 was about 10% faster (`p=0.019`), but local syslog timing
 did not show a clear change (`p=0.853`). The unchanged 404 path served as a
 control. Fewer allocation calls did not justify the extra bytes per 403.
 
+### Daemon-only WebSocket memory
+
+On Linux with `/proc/self/smaps_rollup` available and an open-file limit of
+at least 2048 per process (the driver holds both peers), run:
+
+```sh
+CGO_ENABLED=0 go test -tags=integration -run '^$' \
+  -bench '^BenchmarkDaemonIdleWebSockets$' -benchtime=1x -count=8 ./internal/server
+```
+
+Each sample starts a fresh process running the production server with local TLS
+and test loggers. The driver and plaintext upstream run outside that process.
+The child samples live Go heap (`HeapAlloc` after forced GC) and current process
+RSS (`Rss` from `smaps_rollup`) before the first upgrade and again with all
+tunnels open. A frame round trip on every tunnel before and after the second
+sample verifies that both forwarding directions have started and remain usable.
+No profiler or control endpoint is added to the production daemon.
+
+Linux/arm64 Go 1.26.0 (`CGO_ENABLED=0`), Apple M1 Max, eight fresh processes
+per connection count (median and observed range in KiB per tunnel):
+
+| Open tunnels | Live heap delta | RSS delta |
+|---:|---:|---:|
+| 64 | 53.73 (53.63–53.94) | 126.34 (119.81–135.19) |
+| 256 | 53.27 (53.25–53.31) | 105.63 (104.14–111.38) |
+| 512 | 53.16 (53.15–53.17) | 105.90 (99.50–109.97) |
+
+These are `(open - baseline) / tunnels`, not peak RSS, kernel socket memory,
+or a memory budget. The baseline is a listening process without traffic, so
+the delta includes first-use costs. RSS also includes resident stacks and heap
+pages that the runtime has not returned to the OS. Compare revisions using
+the same connection count, kernel, Go toolchain, and runtime settings; don't
+compare these numbers directly to the earlier three-peer heap fixture. CI
+checks the sampling path with four tunnels, without a memory threshold.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.

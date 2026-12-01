@@ -134,12 +134,16 @@ func TestWebSocketRemainsOpenPastHTTPDeadlinesAndClosesOnShutdown(t *testing.T) 
 }
 
 func exchangeWebSocketFrame(w http.ResponseWriter) error {
+	return serveWebSocketEcho(w, localTestTimeout)
+}
+
+func serveWebSocketEcho(w http.ResponseWriter, timeout time.Duration) error {
 	conn, buf, hijackErr := http.NewResponseController(w).Hijack()
 	if hijackErr != nil {
 		return hijackErr
 	}
 	defer func() { _ = conn.Close() }()
-	if err := conn.SetDeadline(time.Now().Add(localTestTimeout)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return err
 	}
 	if _, err := io.WriteString(buf, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
@@ -149,18 +153,18 @@ func exchangeWebSocketFrame(w http.ResponseWriter) error {
 	if err := buf.Flush(); err != nil {
 		return err
 	}
-	var frame [7]byte
-	if _, err := io.ReadFull(buf, frame[:]); err != nil {
-		return err
+	for {
+		var frame [7]byte
+		if _, err := io.ReadFull(buf, frame[:]); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if _, err := conn.Write([]byte{0x81, 0x01, frame[6] ^ frame[2]}); err != nil {
+			return err
+		}
 	}
-	if _, err := conn.Write([]byte{0x81, 0x01, frame[6] ^ frame[2]}); err != nil {
-		return err
-	}
-	_, err := buf.ReadByte()
-	if errors.Is(err, io.EOF) {
-		return nil
-	}
-	return err
 }
 
 func TestTunnelSetRejectsLateRegistration(t *testing.T) {

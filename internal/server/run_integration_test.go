@@ -39,7 +39,7 @@ func TestDaemonConfigAndReload(t *testing.T) {
 	config := filepath.Join(dir, "config.json")
 	publishDaemonConfig(t, config, initial, redirect)
 
-	child := startDaemonTestProcess(t, dir)
+	child := startDaemonTestProcess(t, dir, "^TestDaemonIntegrationChild$")
 	addr := child.waitForLog(t, "listening https on ")
 	base := "https://" + addr
 	t.Run("startup routing and forwarding", func(t *testing.T) {
@@ -69,21 +69,18 @@ func TestDaemonConfigAndReload(t *testing.T) {
 			t.Fatalf("removed redirect still active: status=%d, want 200", status)
 		}
 	})
-	child.signal(t, syscall.SIGTERM)
-	select {
-	case <-child.done:
-		if child.err != nil {
-			t.Fatalf("daemon shutdown: %v\n%s", child.err, child.logs(t))
-		}
-	case <-time.After(12 * time.Second):
-		t.Fatalf("daemon did not shut down\n%s", child.logs(t))
-	}
+	child.shutdown(t)
 }
 
 func TestDaemonIntegrationChild(t *testing.T) {
 	if os.Getenv(daemonChildEnv) != "1" {
 		t.Skip("only run as the integration subprocess")
 	}
+	runDaemonIntegrationChild(t)
+}
+
+func runDaemonIntegrationChild(t *testing.T) {
+	t.Helper()
 	ctx, stop := signal.NotifyContext(t.Context(), syscall.SIGTERM)
 	defer stop()
 	logger := log.New(os.Stderr, "", 0)
@@ -103,7 +100,7 @@ type daemonTestProcess struct {
 	err     error // Published by closing done.
 }
 
-func startDaemonTestProcess(t *testing.T, dir string) *daemonTestProcess {
+func startDaemonTestProcess(t testing.TB, dir, childTest string) *daemonTestProcess {
 	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
@@ -115,7 +112,7 @@ func startDaemonTestProcess(t *testing.T, dir string) *daemonTestProcess {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	//nolint:gosec // G204: re-exec the current test binary, not a user-selected command.
-	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestDaemonIntegrationChild$", "-test.count=1")
+	cmd := exec.CommandContext(ctx, executable, "-test.run="+childTest, "-test.count=1")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), daemonChildEnv+"=1")
 	cmd.Stdout, cmd.Stderr = output, output
@@ -139,14 +136,27 @@ func startDaemonTestProcess(t *testing.T, dir string) *daemonTestProcess {
 	return child
 }
 
-func (child *daemonTestProcess) signal(t *testing.T, sig os.Signal) {
+func (child *daemonTestProcess) signal(t testing.TB, sig os.Signal) {
 	t.Helper()
 	if err := child.process.Signal(sig); err != nil {
 		t.Fatalf("send %s: %v\n%s", sig, err, child.logs(t))
 	}
 }
 
-func (child *daemonTestProcess) logs(t *testing.T) string {
+func (child *daemonTestProcess) shutdown(t testing.TB) {
+	t.Helper()
+	child.signal(t, syscall.SIGTERM)
+	select {
+	case <-child.done:
+		if child.err != nil {
+			t.Fatalf("daemon shutdown: %v\n%s", child.err, child.logs(t))
+		}
+	case <-time.After(12 * time.Second):
+		t.Fatalf("daemon did not shut down\n%s", child.logs(t))
+	}
+}
+
+func (child *daemonTestProcess) logs(t testing.TB) string {
 	t.Helper()
 	data, err := os.ReadFile(child.logPath)
 	if err != nil {
@@ -155,7 +165,7 @@ func (child *daemonTestProcess) logs(t *testing.T) string {
 	return string(data)
 }
 
-func (child *daemonTestProcess) waitForLog(t *testing.T, prefix string) string {
+func (child *daemonTestProcess) waitForLog(t testing.TB, prefix string) string {
 	t.Helper()
 	timeout := time.NewTimer(5 * time.Second)
 	defer timeout.Stop()
@@ -179,7 +189,7 @@ func (child *daemonTestProcess) waitForLog(t *testing.T, prefix string) string {
 	}
 }
 
-func daemonTestClient(t *testing.T, dir string) *http.Client {
+func daemonTestClient(t testing.TB, dir string) *http.Client {
 	t.Helper()
 	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
 	certs, err := newCertReloader(certPath, keyPath)
@@ -233,7 +243,7 @@ func daemonTestRoute(t *testing.T, name, path string) Route {
 	}}
 }
 
-func publishDaemonConfig(t *testing.T, path string, routes ...Route) {
+func publishDaemonConfig(t testing.TB, path string, routes ...Route) {
 	t.Helper()
 	data, err := json.Marshal(Config{Routes: routes})
 	if err != nil {
@@ -246,7 +256,7 @@ func publishDaemonConfig(t *testing.T, path string, routes ...Route) {
 	}
 }
 
-func writeDaemonTestFile(t *testing.T, path string, data []byte) {
+func writeDaemonTestFile(t testing.TB, path string, data []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
