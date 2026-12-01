@@ -140,7 +140,7 @@ func TestPairedRouteDispatch(t *testing.T) {
 			req.RemoteAddr = tc.peer
 			w := httptest.NewRecorder()
 			if !handleRouteRequest(w, req, trie, testLogger()) {
-				handleNotFoundRequest(w, req)
+				handleNotFoundRequest(w)
 			}
 			if w.Code != tc.status || w.Header().Get("Location") != tc.location {
 				t.Fatalf("status = %d, Location = %q; want %d, %q", w.Code, w.Header().Get("Location"), tc.status, tc.location)

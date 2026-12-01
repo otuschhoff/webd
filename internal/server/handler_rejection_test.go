@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -40,10 +41,16 @@ func TestRouterRejectionResponsesAndLogs(t *testing.T) {
 			req.Header.Set("X-Forwarded-For", "192.0.2.1")
 			req.Header.Set("User-Agent", "quoted \"agent\"")
 			w := httptest.NewRecorder()
+			w.Header().Set("Content-Length", "999")
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
 			handler.ServeHTTP(w, req)
-			if w.Code != tt.status || w.Body.String() != tt.body ||
-				w.Header().Get("Content-Type") != "text/plain; charset=utf-8" ||
-				w.Header().Get("X-Content-Type-Options") != "nosniff" {
+			wantHeader := http.Header{
+				"Content-Type":           {"text/plain; charset=utf-8"},
+				"X-Content-Type-Options": {"nosniff"},
+				"Content-Encoding":       {"gzip"},
+			}
+			if w.Code != tt.status || w.Body.String() != tt.body || !reflect.DeepEqual(w.Header(), wantHeader) {
 				t.Fatalf("rejection response = %d, %q, %v", w.Code, w.Body, w.Header())
 			}
 			if got := diagnostic.String(); got != tt.diagnostic {

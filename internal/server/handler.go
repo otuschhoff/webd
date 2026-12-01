@@ -50,7 +50,7 @@ func handleIncomingRequest(w http.ResponseWriter, r *http.Request, activeRoutes 
 		return
 	}
 
-	handleNotFoundRequest(w, r)
+	handleNotFoundRequest(w)
 }
 
 func handleACMEChallengeRequest(w http.ResponseWriter, r *http.Request, errLog *log.Logger) bool {
@@ -188,7 +188,7 @@ func handleMatchedRouteRequest(w http.ResponseWriter, r *http.Request, route rou
 		return true
 	}
 	if route.proxy == nil {
-		handleNotFoundRequest(w, r)
+		handleNotFoundRequest(w)
 		return true
 	}
 	if route.websocketProxy != nil && isWebSocketUpgrade(r) {
@@ -205,7 +205,7 @@ func isWebSocketUpgrade(r *http.Request) bool {
 }
 
 func handleForbiddenRequest(w http.ResponseWriter, r *http.Request, routePrefix, clientIP string, errLog *log.Logger) {
-	http.Error(w, "Forbidden", http.StatusForbidden)
+	writeRejection(w, http.StatusForbidden, forbiddenBody)
 	errLog.Printf("access_denied path=%q route_prefix=%q client_ip=%q reason=client_ip_not_allowed", r.URL.Path, routePrefix, clientIP)
 }
 
@@ -221,8 +221,26 @@ func handleLocalFileRequest(w http.ResponseWriter, r *http.Request, localHandler
 	localHandler.ServeHTTP(w, r)
 }
 
-func handleNotFoundRequest(w http.ResponseWriter, r *http.Request) {
-	http.NotFound(w, r)
+func handleNotFoundRequest(w http.ResponseWriter) {
+	writeRejection(w, http.StatusNotFound, notFoundBody)
+}
+
+// ResponseWriter.Write must not modify or retain the supplied bytes.
+//
+//nolint:gochecknoglobals // Reuse the fixed bodies without per-request allocation.
+var (
+	forbiddenBody = []byte("Forbidden\n")
+	notFoundBody  = []byte("404 page not found\n")
+)
+
+func writeRejection(w http.ResponseWriter, status int, body []byte) {
+	h := w.Header()
+	// Match http.Error: discard a stale length but preserve Content-Encoding.
+	h.Del("Content-Length")
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_, _ = w.Write(body) // Like http.Error, the response is already committed.
 }
 
 func handleProxyTransport(handler Handler, forceAttemptHTTP2 bool) (http.RoundTripper, error) {

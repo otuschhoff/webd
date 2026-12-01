@@ -533,6 +533,31 @@ For buffer comparisons, change only the fallback allocation in
 between builds. The live-heap samples include both loopback peers; they are
 not daemon-only RSS, stack usage, or production frame p99 measurements.
 
+### Fixed router rejection responses
+
+The router now reuses the fixed 403 and 404 bodies instead of formatting them
+through `http.Error`. It preserves status, headers, body bytes, and access and
+denial logs. In particular, it clears a stale `Content-Length` but leaves
+`Content-Encoding` alone. Other error responses and the syslog sink are unchanged.
+
+Linux/arm64 Go 1.26.0 on Apple M1 Max, eight alternating samples versus
+`ef7dc28`:
+
+| Fixture | B/op before → after | Allocations/op before → after |
+|---|---:|---:|
+| 404, in-process sink | 208 → 192 | 5 → 4 |
+| 403, in-process sink | 256 → 240 | 8 → 7 |
+| 404, local Unix syslog | 392 → 376 | 11 → 10 |
+| 403, local Unix syslog | 624 → 608 | 20 → 19 |
+
+The in-process 404 fixture was about 6% faster; the other timing differences
+were inconclusive. To reproduce, compile both revisions with Go 1.26.0 and
+`CGO_ENABLED=0 go test -c ./internal/server`, then alternate their binaries:
+
+```sh
+./server.test -test.run '^$' -test.bench '^BenchmarkRejectedRequest(Syslog)?$' -test.benchmem -test.benchtime 225ms
+```
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.
