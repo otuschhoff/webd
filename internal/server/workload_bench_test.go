@@ -133,15 +133,17 @@ func (countingLogSink) Write(p []byte) (int, error) { return len(p), nil }
 
 func BenchmarkLoggedProxy(b *testing.B) {
 	for _, tt := range []struct {
-		name string
-		size int
+		name        string
+		size        int
+		reuseParsed bool
 	}{
 		{name: "small_response"},
+		{name: "warm_parsed_get", reuseParsed: true},
 		{name: "256KiB", size: 256 << 10},
 		{name: "8MiB", size: 8 << 20},
 	} {
 		b.Run(tt.name, func(b *testing.B) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tt.size == 0 {
 					if _, err := io.WriteString(w, strings.Repeat("x", 512)); err != nil {
 						b.Error(err)
@@ -156,6 +158,15 @@ func BenchmarkLoggedProxy(b *testing.B) {
 				}
 				w.WriteHeader(http.StatusNoContent)
 			}))
+			var upstreamConnections atomic.Int64
+			if tt.reuseParsed {
+				upstream.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+					if state == http.StateNew {
+						upstreamConnections.Add(1)
+					}
+				}
+			}
+			upstream.Start()
 			b.Cleanup(upstream.Close)
 			addr, ok := upstream.Listener.Addr().(*net.TCPAddr)
 			if !ok {
@@ -183,16 +194,32 @@ func BenchmarkLoggedProxy(b *testing.B) {
 				method, transferSize = http.MethodGet, 512
 				wantStatus, wantSize = http.StatusOK, 512
 			}
+			const target = "https://frontend.example/app/resource?from=test"
+			var parsed *http.Request
+			if tt.reuseParsed {
+				// The production proxy clones the request before rewriting it.
+				parsed = httptest.NewRequest(http.MethodGet, target, nil)
+				proxy.ServeHTTP(w, parsed)
+				if w.status != wantStatus || w.size != wantSize {
+					b.Fatalf("warm-up status=%d size=%d", w.status, w.size)
+				}
+			}
 			b.SetBytes(int64(transferSize))
 			b.ReportAllocs()
 			for b.Loop() {
 				clear(w.header)
 				w.status, w.size = 0, 0
-				req := httptest.NewRequest(method, "https://frontend.example/app/resource?from=test", strings.NewReader(data))
+				req := parsed
+				if req == nil {
+					req = httptest.NewRequest(method, target, strings.NewReader(data))
+				}
 				proxy.ServeHTTP(w, req)
 				if w.status != wantStatus || w.size != wantSize {
 					b.Fatalf("proxy status=%d size=%d", w.status, w.size)
 				}
+			}
+			if tt.reuseParsed && upstreamConnections.Load() != 1 {
+				b.Fatalf("upstream accepted %d connections, want one", upstreamConnections.Load())
 			}
 		})
 	}

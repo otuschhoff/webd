@@ -710,6 +710,59 @@ CGO_ENABLED=0 go test -c -o /tmp/webd-log-bench ./internal/server
   -test.benchmem -test.benchtime 150ms
 ```
 
+#### One-sided 12 KiB tunnel buffers and warm forwarding
+
+Tested a 12 KiB fallback buffer independently in each direction, retaining
+16 KiB in the other. The candidates changed only fallback copy sizes, not the
+fast paths or deadline policy. Ten rotated samples per binary on Linux/arm64
+(Apple M1 Max, Go 1.26.0, cgo disabled), against `b47cacf`:
+
+| Fixture | Both 16 KiB | Client → upstream 12 KiB | Upstream → client 12 KiB |
+|---|---:|---:|---:|
+| 512 idle tunnels, live heap delta per tunnel | 53.16 KiB | 49.16 KiB | 49.16 KiB |
+| 512 idle tunnels, RSS delta per tunnel | 105.43 KiB | 99.81 KiB | 99.07 KiB |
+| 256 KiB round-trip echo | 316.6 µs | 320.0 µs (no clear change, `p=0.218`) | 332.5 µs (+5.03%, `p=0.029`) |
+| 256 KiB echo allocations/op | 16 | 19 (+18.75%, `p<0.001`) | 16 |
+
+Neither candidate showed a clear timing change for 64 B echoes. Keep both
+16 KiB defaults: the 4 KiB live-heap saving comes with either more active
+allocation churn or slower bulk echo, and there is no deployment
+traffic distribution to justify that trade-off. To reproduce, vary the
+fallback size at `trackedTunnel.ReadFrom` (client to upstream) or
+`trackedTunnel.WriteTo` (upstream to client) only. Build each variant with
+`CGO_ENABLED=0 go test -tags=integration -c ./internal/server`, then rotate
+the binaries serially for ten samples using `-test.run '^$'` and:
+
+- `-test.bench '^BenchmarkActiveTunnel$' -test.benchmem -test.benchtime 350ms`
+- `-test.bench '^BenchmarkDaemonIdleWebSockets$/^512$' -test.benchtime 1x`
+
+`BenchmarkLoggedProxy/warm_parsed_get` excludes creation of the incoming GET
+from the timed loop and verifies that the upstream sees one connection for
+warm-up and measurement. Ten samples on the same platform measured a median
+8,281 B/op and 94 allocs/op across the process, including the loopback upstream.
+These are fixture measurements, not savings from a production change. A
+profile filtered to `accessLogMiddleware` attributed about half the process's
+sampled allocated bytes to the proxy handler stack, with the largest flat site
+on that stack in `net/textproto.MIMEHeader.Set`. Allocations on the proxy's
+separate transport goroutines must be inspected separately. The profile did
+not justify replacing standard-library forwarding, changing copy-pool behavior,
+or modifying streaming uploads.
+
+```sh
+CGO_ENABLED=0 go test -c -o /tmp/webd-forward-bench ./internal/server
+/tmp/webd-forward-bench -test.run '^$' \
+  -test.bench '^BenchmarkLoggedProxy$/^warm_parsed_get$' \
+  -test.benchmem -test.benchtime 700ms \
+  -test.memprofile /tmp/webd-forward.pprof -test.memprofilerate 4096
+go tool pprof -alloc_space -focus=accessLogMiddleware -top \
+  /tmp/webd-forward-bench /tmp/webd-forward.pprof
+```
+
+Neither deployment syslog socket (`/run/webd/dev/log` or `/dev/log`) was
+available in the Linux test environment. The local Unix datagram result is
+not evidence of collector compatibility or behavior under backpressure.
+No syslog writer or audit behavior was changed.
+
 ## Execution phases for an LLM
 
 Execute **one finding or one mechanical batch per PR**. The execution request should name the ID, permit only its stated scope, and specify the required tests and compatibility contracts. Before application code changes, obtain human approval of the plan. Start from a clean committed baseline; use `gopls references` before changing shared symbols; record callers, fixtures, and scope. Do not mix code moves with bug fixes or allocation changes. Separate worktrees are suitable only for non-overlapping work; benchmark serially.
