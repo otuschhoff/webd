@@ -458,7 +458,7 @@ func validACMEToken(token string) bool {
 	return true
 }
 
-func createACMEToken(path, content string, uid, gid int) (result error) {
+func createACMEToken(path, content string, _, gid int) (result error) {
 	//nolint:gosec // The operator-selected /run directory and a validated HTTP-01 token form this path.
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -477,28 +477,22 @@ func createACMEToken(path, content string, uid, gid int) (result error) {
 	if _, err := f.WriteString(content); err != nil {
 		return fmt.Errorf("write acme challenge: %w", err)
 	}
-	if err := f.Chown(uid, gid); err != nil {
+	if err := f.Chown(0, gid); err != nil {
 		return fmt.Errorf("chown acme challenge: %w", err)
 	}
-	if err := f.Chmod(0o644); err != nil {
+	if err := f.Chmod(0o640); err != nil {
 		return fmt.Errorf("chmod acme challenge: %w", err)
 	}
 	return nil
 }
 
-func ensureChallengeDir(path string, uid, gid int) error {
+func ensureChallengeDir(path string, _, gid int) error {
 	clean := filepath.Clean(path)
 	if err := validateChallengeDir(clean); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(clean, 0o755); err != nil {
-		return fmt.Errorf("create acme challenge dir %s: %w", clean, err)
-	}
-	if err := os.Chown(clean, uid, gid); err != nil {
-		return fmt.Errorf("chown acme challenge dir %s: %w", clean, err)
-	}
-	if err := os.Chmod(clean, 0o755); err != nil {
-		return fmt.Errorf("chmod acme challenge dir %s: %w", clean, err)
+	if err := ensureOwnedDir(clean, 0, gid, 0o750); err != nil {
+		return fmt.Errorf("prepare acme challenge dir %s: %w", clean, err)
 	}
 	return nil
 }

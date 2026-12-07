@@ -71,7 +71,7 @@ func benchmarkRejectedRequest(b *testing.B, logger *log.Logger, parallel bool) {
 	active.Store(newRouteSet([]routeProxy{{
 		prefix: "/private", allowedIPv4Ranges: []IPv4Range{{Start: 1, End: 1}},
 	}}))
-	handler := accessLogMiddleware(newRequestRouter(&active, logger, ":443"), logger, nil)
+	handler := accessLogMiddleware(newRequestRouter(&active, logger, ":443", nil), logger, nil)
 	for _, tt := range []struct {
 		name, path string
 		status     int
@@ -185,7 +185,7 @@ func BenchmarkLoggedProxy(b *testing.B) {
 			b.Cleanup(func() { closeRouteProxies(routes) })
 			var active atomic.Pointer[routeSet]
 			active.Store(newRouteSet(routes))
-			proxy := accessLogMiddleware(newRequestRouter(&active, logger, ":443"), logger, nil)
+			proxy := accessLogMiddleware(newRequestRouter(&active, logger, ":443", nil), logger, nil)
 			data := strings.Repeat("x", tt.size)
 			w := &benchmarkResponseWriter{header: make(http.Header)}
 			wantStatus, wantSize := http.StatusNoContent, 0
@@ -415,7 +415,7 @@ func benchmarkIdleWebSockets(b *testing.B, upstream *httptest.Server, mixed bool
 	active.Store(newRouteSet(routes))
 	b.Cleanup(func() { closeRouteProxies(active.Load().routes) })
 	tracked := &tunnelSet{}
-	front := httptest.NewTLSServer(accessLogMiddleware(newRequestRouter(&active, logger, ":443"), logger, tracked))
+	front := httptest.NewTLSServer(accessLogMiddleware(newRequestRouter(&active, logger, ":443", nil), logger, tracked))
 	b.Cleanup(front.Close)
 	transport, ok := front.Client().Transport.(*http.Transport)
 	if !ok {

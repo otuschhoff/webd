@@ -87,12 +87,11 @@ func runReload(logOut io.Writer, opts Options) error {
 	if err := validateRunTLSDirs(opts); err != nil {
 		return fmt.Errorf("validate reload runtime directory: %w", err)
 	}
-	if err := ensureRuntimeTLSDir(opts, runUID, runGID); err != nil {
+	if err := ensureRuntimeTLSDir(opts, runGID); err != nil {
 		return fmt.Errorf("prepare reload runtime directory: %w", err)
 	}
 
-	pids, err := findReloadTargets(opts)
-	if err != nil {
+	if _, err := findReloadTargets(opts, runUID); err != nil {
 		return fmt.Errorf("select processes for reload: %w", err)
 	}
 
@@ -124,24 +123,30 @@ func runReload(logOut io.Writer, opts Options) error {
 		return nil
 	}
 
+	pids, err := findReloadTargets(opts, runUID)
+	if err != nil {
+		return fmt.Errorf("re-verify processes for reload: %w", err)
+	}
+
 	return signalReloadTargets(pids, logs, syscall.Kill)
 }
 
-func findReloadTargets(opts Options) ([]int, error) {
+func findReloadTargets(opts Options, runUID int) ([]int, error) {
 	if opts.PrepareOnly {
 		return nil, nil
 	}
-	pids, err := findHTTPSDPIDs()
+	pids, err := findHTTPSDPIDs("/proc", runUID, DefaultBinaryPath)
 	if err != nil {
 		return nil, fmt.Errorf("discover reload targets: %w", err)
 	}
 	if len(pids) == 0 {
-		return nil, fmt.Errorf("no running webd process found")
+		return nil, fmt.Errorf("no running webd process found for uid=%d", runUID)
 	}
-	if err := ensurePortsBoundByHTTPSD(opts.HTTPAddr, opts.HTTPSAddr, pids); err != nil {
+	targets, err := filterPIDsBoundToPorts("/proc", opts.HTTPAddr, opts.HTTPSAddr, pids, listeningInodesForPort)
+	if err != nil {
 		return nil, fmt.Errorf("validate reload target ports: %w", err)
 	}
-	return pids, nil
+	return targets, nil
 }
 
 func signalReloadTargets(pids []int, logs *app.LoggerSet, signal func(int, syscall.Signal) error) error {
@@ -184,7 +189,7 @@ func validateRunTLSDirs(opts Options) error {
 	return nil
 }
 
-func ensureRuntimeTLSDir(opts Options, uid, gid int) error {
+func ensureRuntimeTLSDir(opts Options, gid int) error {
 	runtimeDir := filepath.Clean(filepath.Dir(opts.TLSCertDest))
 	if runtimeDir != filepath.Clean(filepath.Dir(opts.TLSKeyDest)) {
 		return fmt.Errorf("runtime TLS destinations must share one directory")
@@ -193,28 +198,30 @@ func ensureRuntimeTLSDir(opts Options, uid, gid int) error {
 		return fmt.Errorf("runtime config and TLS destinations must share one directory")
 	}
 
-	st, err := os.Stat(runtimeDir)
-	if err == nil {
-		if !st.IsDir() {
-			return fmt.Errorf("runtime TLS path is not a directory: %s", runtimeDir)
-		}
-		return nil
-	}
-	if !os.IsNotExist(err) {
-		return fmt.Errorf("stat runtime TLS directory %s: %w", runtimeDir, err)
-	}
-
-	if err := os.MkdirAll(runtimeDir, 0o750); err != nil {
-		return fmt.Errorf("create runtime TLS directory %s: %w", runtimeDir, err)
-	}
-	if err := os.Chown(runtimeDir, uid, gid); err != nil {
-		return fmt.Errorf("chown runtime TLS directory %s: %w", runtimeDir, err)
-	}
-	if err := os.Chmod(runtimeDir, 0o750); err != nil {
-		return fmt.Errorf("chmod runtime TLS directory %s: %w", runtimeDir, err)
+	if err := ensureOwnedDir(runtimeDir, 0, gid, 0o750); err != nil {
+		return fmt.Errorf("prepare runtime TLS directory %s: %w", runtimeDir, err)
 	}
 
 	return nil
+}
+
+func ensureOwnedDir(path string, uid, gid int, mode os.FileMode) error {
+	clean := filepath.Clean(path)
+	if err := os.MkdirAll(clean, mode); err != nil {
+		return fmt.Errorf("create directory %s: %w", clean, err)
+	}
+	dir, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0) //nolint:gosec // Refuse symlinks and non-directories atomically.
+	if err != nil {
+		return fmt.Errorf("open directory %s without following symlinks: %w", clean, err)
+	}
+	var opErr error
+	if uid >= 0 || gid >= 0 {
+		opErr = dir.Chown(uid, gid)
+	}
+	if opErr == nil {
+		opErr = dir.Chmod(mode)
+	}
+	return errors.Join(opErr, dir.Close())
 }
 
 func lookupRunUser(name string) (uid int, gid int, err error) {
@@ -270,30 +277,19 @@ func stageOnlyLocalTLSArtifacts(opts Options, uid, gid int) (bool, error) {
 	return stageLocalTLSArtifacts(opts, uid, gid)
 }
 
-func stageLocalTLSArtifacts(opts Options, uid, gid int) (bool, error) {
-
+func stageLocalTLSArtifacts(opts Options, _, gid int) (bool, error) {
 	if err := validateTLSBundleOrder(opts.TLSCertSource); err != nil {
 		return false, fmt.Errorf("validate tls cert bundle order: %w", err)
 	}
 
-	certChanged, err := copyFileAtomic(opts.TLSCertSource, opts.TLSCertDest, 0o640)
+	certChanged, err := copyFileAtomicOwned(opts.TLSCertSource, opts.TLSCertDest, 0o640, 0, gid)
 	if err != nil {
 		return false, fmt.Errorf("stage tls cert: %w", err)
 	}
-	if certChanged {
-		if err := os.Chown(opts.TLSCertDest, uid, gid); err != nil {
-			return false, fmt.Errorf("chown staged cert %s: %w", opts.TLSCertDest, err)
-		}
-	}
 
-	keyChanged, err := copyFileAtomic(opts.TLSKeySource, opts.TLSKeyDest, 0o600)
+	keyChanged, err := copyFileAtomicOwned(opts.TLSKeySource, opts.TLSKeyDest, 0o640, 0, gid)
 	if err != nil {
 		return false, fmt.Errorf("stage tls key: %w", err)
-	}
-	if keyChanged {
-		if err := os.Chown(opts.TLSKeyDest, uid, gid); err != nil {
-			return false, fmt.Errorf("chown staged key %s: %w", opts.TLSKeyDest, err)
-		}
 	}
 
 	return certChanged || keyChanged, nil
@@ -321,14 +317,9 @@ func stageConfigArtifact(opts Options, uid, gid int) (bool, error) {
 	}
 	jsonConfig = append(jsonConfig, '\n')
 
-	configChanged, err := writeFileAtomic(opts.ConfigDest, jsonConfig, 0o640)
+	configChanged, err := writeFileAtomicOwned(opts.ConfigDest, jsonConfig, 0o640, 0, gid)
 	if err != nil {
 		return false, fmt.Errorf("stage runtime config %s: %w", opts.ConfigDest, err)
-	}
-	if configChanged {
-		if err := os.Chown(opts.ConfigDest, uid, gid); err != nil {
-			return false, fmt.Errorf("chown staged config %s: %w", opts.ConfigDest, err)
-		}
 	}
 
 	trustedCAChanged := false
@@ -764,15 +755,9 @@ func autoTrustedCAName(handler server.Handler) string {
 	return fmt.Sprintf("auto-%x", sum[:6])
 }
 
-func ensureRuntimeTrustedCADir(uid, gid int) error {
-	if err := os.MkdirAll(DefaultRuntimeTrustedCADir, 0o750); err != nil {
-		return fmt.Errorf("create trusted_ca runtime directory %s: %w", DefaultRuntimeTrustedCADir, err)
-	}
-	if err := os.Chown(DefaultRuntimeTrustedCADir, uid, gid); err != nil {
-		return fmt.Errorf("chown trusted_ca runtime directory %s: %w", DefaultRuntimeTrustedCADir, err)
-	}
-	if err := os.Chmod(DefaultRuntimeTrustedCADir, 0o750); err != nil {
-		return fmt.Errorf("chmod trusted_ca runtime directory %s: %w", DefaultRuntimeTrustedCADir, err)
+func ensureRuntimeTrustedCADir(_, gid int) error {
+	if err := ensureOwnedDir(DefaultRuntimeTrustedCADir, 0, gid, 0o750); err != nil {
+		return fmt.Errorf("prepare trusted_ca runtime directory %s: %w", DefaultRuntimeTrustedCADir, err)
 	}
 	return nil
 }
@@ -981,21 +966,12 @@ func isSelfSignedCertificate(cert *x509.Certificate) bool {
 	return cert.CheckSignatureFrom(cert) == nil
 }
 
-func writeTrustedCAFile(destPath string, pemBlocks [][]byte, uid, gid int) (bool, error) {
+func writeTrustedCAFile(destPath string, pemBlocks [][]byte, _, gid int) (bool, error) {
 	content := make([]byte, 0)
 	for _, block := range pemBlocks {
 		content = append(content, block...)
 	}
-	changed, err := writeFileAtomic(destPath, content, 0o640)
-	if err != nil {
-		return false, err
-	}
-	if changed {
-		if err := os.Chown(destPath, uid, gid); err != nil {
-			return false, err
-		}
-	}
-	return changed, nil
+	return writeFileAtomicOwned(destPath, content, 0o640, 0, gid)
 }
 
 func validateTLSBundleOrder(certPath string) error {
@@ -1027,26 +1003,26 @@ func validateTLSBundleOrder(certPath string) error {
 	return nil
 }
 
-func copyFileAtomic(src, dst string, mode os.FileMode) (bool, error) {
+func copyFileAtomicOwned(src, dst string, mode os.FileMode, uid, gid int) (bool, error) {
 	content, err := os.ReadFile(src)
 	if err != nil {
 		return false, err
 	}
 
-	changed, err := writeFileAtomic(dst, content, mode)
-	if err != nil {
-		return false, err
-	}
-	return changed, nil
+	return writeFileAtomicOwned(dst, content, mode, uid, gid)
 }
 
 func writeFileAtomic(dst string, content []byte, mode os.FileMode) (bool, error) {
-	existing, err := os.ReadFile(dst)
-	if err == nil && bytes.Equal(existing, content) {
-		return false, nil
-	}
-	if err != nil && !os.IsNotExist(err) {
+	return writeFileAtomicOwned(dst, content, mode, -1, -1)
+}
+
+func writeFileAtomicOwned(dst string, content []byte, mode os.FileMode, uid, gid int) (bool, error) {
+	same, err := existingRegularFileMatches(dst, content, mode, uid, gid)
+	if err != nil {
 		return false, err
+	}
+	if same {
+		return false, nil
 	}
 
 	dir := filepath.Dir(dst)
@@ -1060,6 +1036,12 @@ func writeFileAtomic(dst string, content []byte, mode os.FileMode) (bool, error)
 		_ = os.Remove(tmpPath)
 	}()
 
+	if uid >= 0 || gid >= 0 {
+		if err := tmp.Chown(uid, gid); err != nil {
+			_ = tmp.Close()
+			return false, err
+		}
+	}
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return false, err
@@ -1077,7 +1059,50 @@ func writeFileAtomic(dst string, content []byte, mode os.FileMode) (bool, error)
 	return true, nil
 }
 
-func ensurePortsBoundByHTTPSD(httpAddr, httpsAddr string, pids []int) error {
+func existingRegularFileMatches(dst string, content []byte, mode os.FileMode, uid, gid int) (bool, error) {
+	f, err := os.OpenFile(dst, os.O_RDONLY|syscall.O_NOFOLLOW, 0) //nolint:gosec // Refuse symlinks when inspecting destination.
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("destination %s is not a regular file", dst)
+	}
+	existing, err := io.ReadAll(f)
+	if err != nil {
+		return false, err
+	}
+	if !bytes.Equal(existing, content) || info.Mode().Perm() != mode.Perm() {
+		return false, nil
+	}
+	if uid >= 0 || gid >= 0 {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return false, nil
+		}
+		if uid >= 0 && int(st.Uid) != uid {
+			return false, nil
+		}
+		if gid >= 0 && int(st.Gid) != gid {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func filterPIDsBoundToPorts(
+	procRoot, httpAddr, httpsAddr string,
+	pids []int,
+	lookupInodes func(int) (map[string]struct{}, error),
+) ([]int, error) {
 	ports := []struct {
 		label string
 		addr  string
@@ -1086,24 +1111,28 @@ func ensurePortsBoundByHTTPSD(httpAddr, httpsAddr string, pids []int) error {
 		{label: "https", addr: httpsAddr},
 	}
 
+	candidates := pids
 	for _, p := range ports {
 		port, err := parsePort(p.addr)
 		if err != nil {
-			return fmt.Errorf("%s port parse failed for %s: %w", p.label, p.addr, err)
+			return nil, fmt.Errorf("%s port parse failed for %s: %w", p.label, p.addr, err)
 		}
-		inodes, err := listeningInodesForPort(port)
+		inodes, err := lookupInodes(port)
 		if err != nil {
-			return fmt.Errorf("%s port lookup failed for %s: %w", p.label, p.addr, err)
+			return nil, fmt.Errorf("%s port lookup failed for %s: %w", p.label, p.addr, err)
 		}
 		if len(inodes) == 0 {
-			return fmt.Errorf("%s port %s is not currently bound", p.label, p.addr)
+			return nil, fmt.Errorf("%s port %s is not currently bound", p.label, p.addr)
 		}
-		if !anyPIDOwnsInode(pids, inodes) {
-			return fmt.Errorf("%s port %s is not bound by a running webd process", p.label, p.addr)
+		owners := pidsOwningInodes(procRoot, candidates, inodes)
+		if len(owners) == 0 {
+			return nil, fmt.Errorf("%s port %s is not bound by a running webd process", p.label, p.addr)
 		}
+		candidates = owners
 	}
 
-	return nil
+	sort.Ints(candidates)
+	return candidates, nil
 }
 
 func parsePort(addr string) (int, error) {
@@ -1114,9 +1143,10 @@ func parsePort(addr string) (int, error) {
 	return strconv.Atoi(portStr)
 }
 
-func anyPIDOwnsInode(pids []int, inodes map[string]struct{}) bool {
+func pidsOwningInodes(procRoot string, pids []int, inodes map[string]struct{}) []int {
+	owners := make([]int, 0, len(pids))
 	for _, pid := range pids {
-		fdDir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
+		fdDir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
 		fds, err := os.ReadDir(fdDir)
 		if err != nil {
 			continue
@@ -1131,17 +1161,25 @@ func anyPIDOwnsInode(pids []int, inodes map[string]struct{}) bool {
 			}
 			inode := strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]")
 			if _, ok := inodes[inode]; ok {
-				return true
+				owners = append(owners, pid)
+				break
 			}
 		}
 	}
-	return false
+	return owners
 }
 
-func findHTTPSDPIDs() ([]int, error) {
-	entries, err := os.ReadDir("/proc")
+func findHTTPSDPIDs(procRoot string, runUID int, expectedExe string) ([]int, error) {
+	entries, err := os.ReadDir(procRoot)
 	if err != nil {
-		return nil, fmt.Errorf("read /proc: %w", err)
+		return nil, fmt.Errorf("read %s: %w", procRoot, err)
+	}
+
+	var expectedResolved string
+	if expectedExe != "" {
+		if resolved, err := filepath.EvalSymlinks(expectedExe); err == nil {
+			expectedResolved = resolved
+		}
 	}
 
 	self := os.Getpid()
@@ -1155,14 +1193,61 @@ func findHTTPSDPIDs() ([]int, error) {
 			continue
 		}
 
-		comm, readErr := os.ReadFile(filepath.Join("/proc", entry.Name(), "comm"))
-		if readErr != nil {
+		pidDir := filepath.Join(procRoot, entry.Name())
+		comm, readErr := os.ReadFile(filepath.Join(pidDir, "comm"))
+		if readErr != nil || strings.TrimSpace(string(comm)) != "webd" {
 			continue
 		}
-		if strings.TrimSpace(string(comm)) == "webd" {
-			pids = append(pids, pid)
+
+		statusBytes, statusErr := os.ReadFile(filepath.Join(pidDir, "status"))
+		if statusErr != nil {
+			continue
 		}
+		realUID, effectiveUID, ok := parseProcStatusUIDs(string(statusBytes))
+		if !ok || realUID != runUID || effectiveUID != runUID {
+			continue
+		}
+
+		exeTarget, exeErr := os.Readlink(filepath.Join(pidDir, "exe"))
+		if exeErr != nil || !matchesExpectedWebdExe(exeTarget, expectedExe, expectedResolved) {
+			continue
+		}
+
+		pids = append(pids, pid)
 	}
 	sort.Ints(pids)
 	return pids, nil
+}
+
+func parseProcStatusUIDs(status string) (realUID, effectiveUID int, ok bool) {
+	for line := range strings.SplitSeq(status, "\n") {
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "Uid:"))
+		if len(fields) < 2 {
+			return 0, 0, false
+		}
+		r, err1 := strconv.Atoi(fields[0])
+		e, err2 := strconv.Atoi(fields[1])
+		if err1 != nil || err2 != nil {
+			return 0, 0, false
+		}
+		return r, e, true
+	}
+	return 0, 0, false
+}
+
+func matchesExpectedWebdExe(exeTarget, expectedExe, expectedResolved string) bool {
+	cleanExe := strings.TrimSuffix(strings.TrimSpace(exeTarget), " (deleted)")
+	if cleanExe == "" {
+		return false
+	}
+	if expectedResolved != "" {
+		return cleanExe == expectedResolved || cleanExe == expectedExe
+	}
+	if expectedExe != "" {
+		return cleanExe == expectedExe || filepath.Base(cleanExe) == "webd"
+	}
+	return filepath.Base(cleanExe) == "webd"
 }

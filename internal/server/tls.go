@@ -14,6 +14,8 @@ import (
 	"os"
 	"sync/atomic"
 	"time"
+
+	"webd/internal/app"
 )
 
 type certReloader struct {
@@ -48,6 +50,13 @@ func (c *certReloader) Reload() error {
 	if err != nil {
 		return fmt.Errorf("load tls cert/key: %w (cert=%s key=%s; ensure cert PEM starts with the leaf certificate, followed by intermediates, and that the private key matches the leaf cert)", err, c.certPath, c.keyPath)
 	}
+	if loaded.Leaf == nil && len(loaded.Certificate) > 0 {
+		leaf, parseErr := x509.ParseCertificate(loaded.Certificate[0])
+		if parseErr != nil {
+			return fmt.Errorf("parse leaf tls cert: %w", parseErr)
+		}
+		loaded.Leaf = leaf
+	}
 	c.cert.Store(&loaded)
 	return nil
 }
@@ -58,6 +67,17 @@ func (c *certReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 		return nil, fmt.Errorf("tls certificate is not loaded")
 	}
 	return loaded, nil
+}
+
+func (c *certReloader) AllowsHost(hostname string) bool {
+	if c == nil {
+		return false
+	}
+	loaded := c.cert.Load()
+	if loaded == nil || loaded.Leaf == nil {
+		return false
+	}
+	return app.VerifyCertificateHostname(loaded.Leaf, hostname) == nil
 }
 
 // createTemporarySelfSignedCert generates a temporary self-signed certificate
@@ -107,6 +127,13 @@ func createTemporarySelfSignedCert(cr *certReloader) error {
 	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return fmt.Errorf("load temporary cert/key pair: %w", err)
+	}
+	if tlsCert.Leaf == nil && len(tlsCert.Certificate) > 0 {
+		leaf, parseErr := x509.ParseCertificate(tlsCert.Certificate[0])
+		if parseErr != nil {
+			return fmt.Errorf("parse temporary leaf cert: %w", parseErr)
+		}
+		tlsCert.Leaf = leaf
 	}
 
 	cr.cert.Store(&tlsCert)

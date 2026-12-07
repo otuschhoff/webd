@@ -190,7 +190,9 @@ func TestRequestRouterOnHTTPAndHTTPS(t *testing.T) {
 		})},
 		{prefix: "/old", redirectTarget: "/new"},
 	}))
-	router := newRequestRouter(&active, log.New(io.Discard, "", 0), ":443")
+	router := newRequestRouter(&active, log.New(io.Discard, "", 0), ":443", func(host string) bool {
+		return host == "example.test"
+	})
 	cleartext := httptest.NewServer(router)
 	t.Cleanup(cleartext.Close)
 	secure := httptest.NewTLSServer(router)
@@ -226,6 +228,121 @@ func TestRequestRouterOnHTTPAndHTTPS(t *testing.T) {
 			if resp.StatusCode != tc.status || resp.Header.Get("Location") != tc.location {
 				t.Errorf("got status %d, Location %q; want %d, %q",
 					resp.StatusCode, resp.Header.Get("Location"), tc.status, tc.location)
+			}
+		})
+	}
+}
+
+func TestHTTPToHTTPSRedirectHostValidation(t *testing.T) {
+	t.Parallel()
+
+	var active atomic.Pointer[routeSet]
+	active.Store(newRouteSet(nil))
+	router := newRequestRouter(&active, log.New(io.Discard, "", 0), ":443", func(host string) bool {
+		return host == "example.test"
+	})
+
+	for _, tc := range []struct {
+		name         string
+		host         string
+		wantStatus   int
+		wantLocation string
+		wantVary     string
+		wantCache    string
+	}{
+		{
+			name:         "allowed host redirects with cache guards",
+			host:         "example.test",
+			wantStatus:   http.StatusMovedPermanently,
+			wantLocation: "https://example.test/path?q=1",
+			wantVary:     "Host",
+			wantCache:    "no-store",
+		},
+		{
+			name:       "untrusted host rejected",
+			host:       "evil.example",
+			wantStatus: http.StatusMisdirectedRequest,
+		},
+		{
+			name:       "empty host rejected",
+			host:       "",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "malformed host with path separator rejected",
+			host:       "example.test/evil",
+			wantStatus: http.StatusBadRequest,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, "http://example.test/path?q=1", nil)
+			req.Host = tc.host
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", w.Code, tc.wantStatus)
+			}
+			if got := w.Header().Get("Location"); got != tc.wantLocation {
+				t.Fatalf("Location = %q, want %q", got, tc.wantLocation)
+			}
+			if tc.wantVary != "" && w.Header().Get("Vary") != tc.wantVary {
+				t.Fatalf("Vary = %q, want %q", w.Header().Get("Vary"), tc.wantVary)
+			}
+			if tc.wantCache != "" && w.Header().Get("Cache-Control") != tc.wantCache {
+				t.Fatalf("Cache-Control = %q, want %q", w.Header().Get("Cache-Control"), tc.wantCache)
+			}
+		})
+	}
+}
+
+func TestConfigureRouteProxyRewritePreventsBasePathEscape(t *testing.T) {
+	t.Parallel()
+
+	upstream := &Handler{Protocol: "http", Hostname: "127.0.0.1", Port: 8080, Path: "/api/v1"}
+	routes, err := buildRouteProxies(&Config{Routes: []Route{{Path: "/api", Handler: upstream}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeRouteProxies(routes) })
+	proxy := routes[0].proxy
+
+	for _, tc := range []struct {
+		name        string
+		path        string
+		rawPath     string
+		wantPath    string
+		wantRawPath string
+	}{
+		{
+			name:        "preserves normal encoded path",
+			path:        "/api/item name",
+			rawPath:     "/api/item%20name",
+			wantPath:    "/api/v1/item name",
+			wantRawPath: "/api/v1/item%20name",
+		},
+		{
+			name:        "clamps parent traversal inside target base path",
+			path:        "/api/../../admin",
+			wantPath:    "/api/v1/admin",
+			wantRawPath: "",
+		},
+		{
+			name:        "strips encoded traversal in RawPath",
+			path:        "/api/../../admin",
+			rawPath:     "/api/%2e%2e/%2e%2e/admin",
+			wantPath:    "/api/v1/admin",
+			wantRawPath: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "https://example.test/", nil)
+			req.URL.Path = tc.path
+			req.URL.RawPath = tc.rawPath
+			proxy.Rewrite(&httputil.ProxyRequest{Out: req})
+			if req.URL.Path != tc.wantPath || req.URL.RawPath != tc.wantRawPath {
+				t.Fatalf("got Path=%q RawPath=%q; want Path=%q RawPath=%q",
+					req.URL.Path, req.URL.RawPath, tc.wantPath, tc.wantRawPath)
 			}
 		})
 	}

@@ -65,7 +65,7 @@ func run(ctx context.Context, opts RunOptions, logs *app.LoggerSet, reloads <-ch
 	logs.Ops.Print("reload enabled: send SIGHUP to reload TLS cert/key and proxy config")
 
 	tunnels := &tunnelSet{}
-	router := newRequestRouter(&active, logs.Error, opts.HTTPSAddr)
+	router := newRequestRouter(&active, logs.Error, opts.HTTPSAddr, certs.AllowsHost)
 	handler := accessLogMiddleware(router, logs.Access, tunnels)
 	httpSrv := newInboundServer(opts.HTTPAddr, handler)
 	httpsSrv := newInboundServer(opts.HTTPSAddr, handler)

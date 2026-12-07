@@ -188,3 +188,60 @@ func TestBuildRouteProxies_NormalizesTrailingSlashForMatching(t *testing.T) {
 		}
 	}
 }
+
+func TestRouteCanonicalizationPreventsAccessControlBypass(t *testing.T) {
+	t.Parallel()
+
+	var seenPath string
+	trie := buildRouteTrie([]routeProxy{
+		{
+			prefix: "/",
+			localHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seenPath = r.URL.Path
+				w.WriteHeader(http.StatusOK)
+			}),
+		},
+		{
+			prefix:            "/admin",
+			allowedIPv4Ranges: []IPv4Range{{Start: 0xc0000201, End: 0xc0000201}}, // 192.0.2.1
+			localHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seenPath = r.URL.Path
+				w.WriteHeader(http.StatusAccepted)
+			}),
+		},
+	})
+
+	for _, tc := range []struct {
+		name     string
+		target   string
+		rawPath  string
+		peer     string
+		wantCode int
+		wantPath string
+	}{
+		{name: "double slash blocked for disallowed IP", target: "//admin/secret", peer: "192.0.2.2:1234", wantCode: http.StatusForbidden},
+		{name: "dot segment blocked for disallowed IP", target: "/./admin/secret", peer: "192.0.2.2:1234", wantCode: http.StatusForbidden},
+		{name: "double slash canonicalized for allowed IP", target: "//admin//secret", peer: "192.0.2.1:1234", wantCode: http.StatusAccepted, wantPath: "/admin/secret"},
+		{name: "parent traversal rejected", target: "/foo/../admin/secret", peer: "192.0.2.2:1234", wantCode: http.StatusBadRequest},
+		{name: "encoded parent traversal rejected", target: "/admin/secret", rawPath: "/foo/%2e%2e/admin/secret", peer: "192.0.2.2:1234", wantCode: http.StatusBadRequest},
+		{name: "backslash parent traversal rejected", target: "/foo/..%5cadmin/secret", rawPath: "/foo/..%5cadmin/secret", peer: "192.0.2.2:1234", wantCode: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seenPath = ""
+			req := httptest.NewRequest(http.MethodGet, "https://example.test/", nil)
+			req.URL.Path = tc.target
+			req.URL.RawPath = tc.rawPath
+			req.RemoteAddr = tc.peer
+			w := httptest.NewRecorder()
+			if !handleRouteRequest(w, req, trie, testLogger()) {
+				handleNotFoundRequest(w)
+			}
+			if w.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d", w.Code, tc.wantCode)
+			}
+			if tc.wantPath != "" && seenPath != tc.wantPath {
+				t.Fatalf("forwarded path = %q, want %q", seenPath, tc.wantPath)
+			}
+		})
+	}
+}

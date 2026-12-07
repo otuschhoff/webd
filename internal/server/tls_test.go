@@ -46,6 +46,12 @@ func TestNewCertReloaderBootstrapsOnlyWhenBothAbsent(t *testing.T) {
 			if err != nil || len(cert.Certificate) == 0 {
 				t.Fatalf("bootstrap certificate not available: %v", err)
 			}
+			if !cr.AllowsHost("localhost") || !cr.AllowsHost("127.0.0.1") {
+				t.Fatal("bootstrap certificate should allow localhost and 127.0.0.1")
+			}
+			if cr.AllowsHost("evil.example") {
+				t.Fatal("bootstrap certificate must not allow unrelated host")
+			}
 		})
 	}
 }

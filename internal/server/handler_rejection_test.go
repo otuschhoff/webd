@@ -75,7 +75,7 @@ func TestRouterRejectionResponsesAndLogs(t *testing.T) {
 		t.Run(tt.path[1:], func(t *testing.T) {
 			t.Parallel()
 			var access, diagnostic bytes.Buffer
-			router := newRequestRouter(&active, log.New(&diagnostic, "", 0), ":443")
+			router := newRequestRouter(&active, log.New(&diagnostic, "", 0), ":443", nil)
 			handler := accessLogMiddleware(router, log.New(&access, "", 0), nil)
 			req := httptest.NewRequest(http.MethodGet, "https://frontend.example"+tt.path+"?q=1", nil)
 			req.RemoteAddr = "203.0.113.9:43210"

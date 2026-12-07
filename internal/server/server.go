@@ -296,7 +296,7 @@ func (t *routeTrieNode) match(path string) *routeProxy {
 		return nil
 	}
 
-	normalizedPath := normalizeRoutePrefix(path)
+	normalizedPath := normalizeRoutePrefix(canonicalizeRequestPath(path))
 	node := t
 	matched := (*routeProxy)(nil)
 	for i := 0; i < len(normalizedPath); i++ {
@@ -499,6 +499,11 @@ func configureRouteProxyRewrite(proxy *httputil.ReverseProxy, target *url.URL, r
 	proxy.Rewrite = func(pr *httputil.ProxyRequest) {
 		req := pr.Out
 		trimmedPath, trimmedRawPath := trimRoutePrefix(req.URL.Path, req.URL.RawPath, normalizedPrefix)
+		cleanSuffix := cleanProxySuffix(trimmedPath)
+		if cleanSuffix != trimmedPath || hasPathTraversalSegment(trimmedPath, trimmedRawPath) {
+			trimmedPath = cleanSuffix
+			trimmedRawPath = ""
+		}
 
 		req.URL.Scheme = target.Scheme
 		req.URL.Host = target.Host
@@ -506,7 +511,15 @@ func configureRouteProxyRewrite(proxy *httputil.ReverseProxy, target *url.URL, r
 		if target.RawPath == "" && trimmedRawPath == "" {
 			req.URL.RawPath = ""
 		} else {
-			req.URL.RawPath = joinProxyPath(target.RawPath, trimmedRawPath)
+			baseRaw := target.RawPath
+			if baseRaw == "" {
+				baseRaw = target.EscapedPath()
+			}
+			suffixRaw := trimmedRawPath
+			if suffixRaw == "" {
+				suffixRaw = (&url.URL{Path: trimmedPath}).EscapedPath()
+			}
+			req.URL.RawPath = joinProxyPath(baseRaw, suffixRaw)
 		}
 
 		switch {
@@ -550,6 +563,17 @@ func trimRoutePrefix(path, rawPath, routePrefix string) (string, string) {
 	}
 
 	return trimmedPath, trimmedRawPath
+}
+
+func cleanProxySuffix(suffix string) string {
+	if suffix == "" {
+		return ""
+	}
+	cleaned := path.Clean("/" + suffix)
+	if cleaned != "/" && strings.HasSuffix(suffix, "/") {
+		cleaned += "/"
+	}
+	return cleaned
 }
 
 func joinProxyPath(base, suffix string) string {

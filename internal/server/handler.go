@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -31,17 +32,17 @@ const (
 	upstreamHeaderTimeout      = 30 * time.Second
 )
 
-func newRequestRouter(activeRoutes *atomic.Pointer[routeSet], errLog *log.Logger, httpsAddr string) http.Handler {
+func newRequestRouter(activeRoutes *atomic.Pointer[routeSet], errLog *log.Logger, httpsAddr string, allowedRedirectHost func(string) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleIncomingRequest(w, r, activeRoutes, errLog, httpsAddr)
+		handleIncomingRequest(w, r, activeRoutes, errLog, httpsAddr, allowedRedirectHost)
 	})
 }
 
-func handleIncomingRequest(w http.ResponseWriter, r *http.Request, activeRoutes *atomic.Pointer[routeSet], errLog *log.Logger, httpsAddr string) {
+func handleIncomingRequest(w http.ResponseWriter, r *http.Request, activeRoutes *atomic.Pointer[routeSet], errLog *log.Logger, httpsAddr string, allowedRedirectHost func(string) bool) {
 	if handleACMEChallengeRequest(w, r, errLog) {
 		return
 	}
-	if handleHTTPToHTTPSRedirectRequest(w, r, httpsAddr) {
+	if handleHTTPToHTTPSRedirectRequest(w, r, httpsAddr, allowedRedirectHost) {
 		return
 	}
 
@@ -90,24 +91,44 @@ func handleACMEChallengeRequest(w http.ResponseWriter, r *http.Request, errLog *
 	return true
 }
 
-func handleHTTPToHTTPSRedirectRequest(w http.ResponseWriter, r *http.Request, httpsAddr string) bool {
+func handleHTTPToHTTPSRedirectRequest(w http.ResponseWriter, r *http.Request, httpsAddr string, allowedRedirectHost func(string) bool) bool {
 	if r.TLS != nil {
 		return false
 	}
-	httpsURL := buildEquivalentHTTPSURL(r, httpsAddr)
+	hostname, reqPort := splitRequestHostPort(r.Host)
+	if !isValidRedirectHostname(hostname) {
+		writeRejection(w, http.StatusBadRequest, badRequestBody)
+		return true
+	}
+	if allowedRedirectHost == nil || !allowedRedirectHost(hostname) {
+		writeRejection(w, http.StatusMisdirectedRequest, misdirectedRequestBody)
+		return true
+	}
+	httpsURL := buildEquivalentHTTPSURL(r, hostname, reqPort, httpsAddr)
+	w.Header().Set("Vary", "Host")
+	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, httpsURL, http.StatusMovedPermanently)
 	return true
 }
 
-func buildEquivalentHTTPSURL(r *http.Request, httpsAddr string) string {
-	hostname, reqPort := splitRequestHostPort(r.Host)
+func isValidRedirectHostname(hostname string) bool {
 	if hostname == "" {
-		hostname = r.Host
+		return false
 	}
-	if hostname == "" {
-		hostname = "localhost"
+	for i := 0; i < len(hostname); i++ {
+		c := hostname[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+		switch c {
+		case '/', '\\', '@', '?', '#':
+			return false
+		}
 	}
+	return true
+}
 
+func buildEquivalentHTTPSURL(r *http.Request, hostname, reqPort, httpsAddr string) string {
 	httpsPort := parseListenPort(httpsAddr)
 	if httpsPort == "" {
 		httpsPort = reqPort
@@ -164,11 +185,68 @@ func parseListenPort(addr string) string {
 }
 
 func handleRouteRequest(w http.ResponseWriter, r *http.Request, matcher *routeTrieNode, errLog *log.Logger) bool {
+	if hasPathTraversalSegment(r.URL.Path, r.URL.RawPath) {
+		writeRejection(w, http.StatusBadRequest, badRequestBody)
+		return true
+	}
+	if canonical := canonicalizeRequestPath(r.URL.Path); canonical != r.URL.Path {
+		r.URL.Path = canonical
+		r.URL.RawPath = ""
+	}
 	route := matcher.match(r.URL.Path)
 	if route == nil {
 		return false
 	}
 	return handleMatchedRouteRequest(w, r, *route, errLog)
+}
+
+func canonicalizeRequestPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	cleaned := path.Clean(p)
+	if cleaned != "/" && strings.HasSuffix(p, "/") {
+		cleaned += "/"
+	}
+	return cleaned
+}
+
+func hasPathTraversalSegment(decodedPath, rawPath string) bool {
+	if pathContainsParentSegment(decodedPath) {
+		return true
+	}
+	if rawPath == "" {
+		return false
+	}
+	for part := range strings.FieldsFuncSeq(rawPath, isPathSeparator) {
+		if part == ".." {
+			return true
+		}
+		unescaped, err := url.PathUnescape(part)
+		if err != nil {
+			return true
+		}
+		if pathContainsParentSegment(unescaped) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathContainsParentSegment(p string) bool {
+	for part := range strings.FieldsFuncSeq(p, isPathSeparator) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isPathSeparator(r rune) bool {
+	return r == '/' || r == '\\'
 }
 
 func handleMatchedRouteRequest(w http.ResponseWriter, r *http.Request, route routeProxy, errLog *log.Logger) bool {
@@ -229,8 +307,10 @@ func handleNotFoundRequest(w http.ResponseWriter) {
 //
 //nolint:gochecknoglobals // Reuse the fixed bodies without per-request allocation.
 var (
-	forbiddenBody = []byte("Forbidden\n")
-	notFoundBody  = []byte("404 page not found\n")
+	badRequestBody         = []byte("Bad Request\n")
+	forbiddenBody          = []byte("Forbidden\n")
+	notFoundBody           = []byte("404 page not found\n")
+	misdirectedRequestBody = []byte("Misdirected Request\n")
 )
 
 func writeRejection(w http.ResponseWriter, status int, body []byte) {
