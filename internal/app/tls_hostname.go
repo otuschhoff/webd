@@ -2,6 +2,7 @@ package app
 
 import (
 	"crypto/x509"
+	"fmt"
 	"net"
 	"strings"
 )
@@ -9,33 +10,32 @@ import (
 // VerifyCertificateHostname accepts normal SAN-based matches and falls back to
 // legacy Common Name matching only when the certificate has no SANs at all.
 func VerifyCertificateHostname(cert *x509.Certificate, hostname string) error {
-	if err := verifyHostnameWithLegacyCN(cert, hostname); err == nil {
+	err := verifyHostnameWithLegacyCN(cert, hostname)
+	if err == nil {
 		return nil
-	} else {
-		// Allow loopback backends addressed by IP to validate against localhost
-		// certs (common for local-only services and dev setups).
-		if isLoopbackIPHostname(hostname) {
-			if fallbackErr := verifyHostnameWithLegacyCN(cert, "localhost"); fallbackErr == nil {
-				return nil
-			}
-		}
-		return err
 	}
+	// Allow loopback backends addressed by IP to validate against localhost
+	// certs (common for local-only services and dev setups).
+	if isLoopbackIPHostname(hostname) {
+		if fallbackErr := verifyHostnameWithLegacyCN(cert, "localhost"); fallbackErr == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func verifyHostnameWithLegacyCN(cert *x509.Certificate, hostname string) error {
-	if err := cert.VerifyHostname(hostname); err == nil {
+	err := cert.VerifyHostname(hostname)
+	if err == nil {
 		return nil
-	} else if certificateHasSANs(cert) {
-		return err
+	}
+	if certificateHasSANs(cert) {
+		return fmt.Errorf("verify certificate hostname %q: %w", hostname, err)
 	}
 
 	commonName := strings.TrimSpace(cert.Subject.CommonName)
-	if commonName == "" {
-		return cert.VerifyHostname(hostname)
-	}
-	if !legacyCommonNameMatchesHost(commonName, hostname) {
-		return cert.VerifyHostname(hostname)
+	if commonName == "" || !legacyCommonNameMatchesHost(commonName, hostname) {
+		return fmt.Errorf("verify certificate hostname %q: %w", hostname, err)
 	}
 	return nil
 }

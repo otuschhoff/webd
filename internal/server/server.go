@@ -612,10 +612,7 @@ func configureLocationHeaderRewrite(proxy *httputil.ReverseProxy, matchRe *regex
 		if resp == nil {
 			return nil
 		}
-		location := resp.Header.Get("Location")
-		if location == "" {
-			// no location header rewrite needed
-		} else {
+		if location := resp.Header.Get("Location"); location != "" {
 			rewritten := rewriteLocationToRequestHTTPS(location, resp.Request, handlerHost)
 			if matchRe != nil {
 				rewritten = matchRe.ReplaceAllString(rewritten, replace)
@@ -626,9 +623,7 @@ func configureLocationHeaderRewrite(proxy *httputil.ReverseProxy, matchRe *regex
 		}
 
 		if rewriteBaseHref {
-			if err := rewriteHTMLBaseHref(resp, routePrefix, handlerBasePath); err != nil {
-				return err
-			}
+			return rewriteHTMLBaseHref(resp, routePrefix, handlerBasePath)
 		}
 		return nil
 	}
@@ -665,15 +660,20 @@ func rewriteHTMLBaseHref(resp *http.Response, routePrefix, handlerBasePath strin
 		return fmt.Errorf("close html body: %w", err)
 	}
 	baseHref := desiredFrontendBaseHref(routePrefix, handlerBasePath, resp.Request)
-	rewrittenBody, changed := injectOrReplaceBaseHref(body, html.EscapeString(baseHref))
+	splice, changed := planBaseHrefSplice(body, html.EscapeString(baseHref))
 	if !changed {
 		resp.Body = io.NopCloser(prefix)
 		return nil
 	}
 
-	resp.Body = io.NopCloser(bytes.NewReader(rewrittenBody))
-	resp.ContentLength = int64(len(rewrittenBody))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(rewrittenBody)))
+	rewrittenLen := len(body) - (splice.end - splice.start) + len(splice.replacement)
+	resp.Body = io.NopCloser(io.MultiReader(
+		bytes.NewReader(body[:splice.start]),
+		strings.NewReader(splice.replacement),
+		bytes.NewReader(body[splice.end:]),
+	))
+	resp.ContentLength = int64(rewrittenLen)
+	resp.Header.Set("Content-Length", strconv.Itoa(rewrittenLen))
 	for _, field := range []string{
 		"Etag", "Last-Modified", "Accept-Ranges", "Content-Md5", "Digest", "Content-Digest", "Repr-Digest", "Trailer",
 	} {
@@ -811,19 +811,25 @@ var (
 	hrefAttrRe     = regexp.MustCompile(`(?is)\bhref\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)`)
 )
 
-func injectOrReplaceBaseHref(body []byte, href string) ([]byte, bool) {
+type htmlSplice struct {
+	start       int
+	end         int
+	replacement string
+}
+
+func planBaseHrefSplice(body []byte, href string) (htmlSplice, bool) {
 	baseTag := `<base href="` + href + `">`
 
 	headLoc := headTagRe.FindIndex(body)
 	if headLoc == nil {
 		insert := `<head>` + baseTag + `</head>`
 		if htmlLoc := htmlTagRe.FindIndex(body); htmlLoc != nil {
-			return spliceHTML(body, htmlLoc[1], htmlLoc[1], insert), true
+			return htmlSplice{start: htmlLoc[1], end: htmlLoc[1], replacement: insert}, true
 		}
 		if bodyLoc := bodyTagRe.FindIndex(body); bodyLoc != nil {
-			return spliceHTML(body, bodyLoc[0], bodyLoc[0], insert), true
+			return htmlSplice{start: bodyLoc[0], end: bodyLoc[0], replacement: insert}, true
 		}
-		return spliceHTML(body, 0, 0, insert), true
+		return htmlSplice{start: 0, end: 0, replacement: insert}, true
 	}
 
 	headStart := headLoc[1]
@@ -839,19 +845,12 @@ func injectOrReplaceBaseHref(body []byte, href string) ([]byte, bool) {
 		orig := string(body[start:end])
 		repl := replaceOrInsertHrefAttr(orig, href)
 		if repl == orig {
-			return body, false
+			return htmlSplice{}, false
 		}
-		return spliceHTML(body, start, end, repl), true
+		return htmlSplice{start: start, end: end, replacement: repl}, true
 	}
 
-	return spliceHTML(body, headStart, headStart, baseTag), true
-}
-
-func spliceHTML(body []byte, start, end int, replacement string) []byte {
-	out := make([]byte, 0, len(body)-(end-start)+len(replacement))
-	out = append(out, body[:start]...)
-	out = append(out, replacement...)
-	return append(out, body[end:]...)
+	return htmlSplice{start: headStart, end: headStart, replacement: baseTag}, true
 }
 
 func replaceOrInsertHrefAttr(baseTag, href string) string {
@@ -951,11 +950,12 @@ func remoteAddrHost(addr string) string {
 		return ""
 	}
 	if i := strings.LastIndexByte(addr, ':'); i > 0 {
-		if addr[0] == '[' {
+		switch {
+		case addr[0] == '[':
 			if end := strings.LastIndexByte(addr, ']'); end > 0 && end < i {
 				return addr[1:end]
 			}
-		} else if strings.IndexByte(addr, ':') == i {
+		case strings.IndexByte(addr, ':') == i:
 			return addr[:i]
 		}
 	}
@@ -987,7 +987,10 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 	}
 	n, err := r.ResponseWriter.Write(b)
 	r.size += n
-	return n, err
+	if err != nil {
+		return n, fmt.Errorf("write response body: %w", err)
+	}
+	return n, nil
 }
 
 func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {

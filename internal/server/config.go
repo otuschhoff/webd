@@ -13,22 +13,26 @@ import (
 	"webd/internal/app"
 )
 
+// IPv4Range is an inclusive IPv4 address interval represented as big-endian uint32 values.
 type IPv4Range struct {
 	Start uint32 `json:"start"`
 	End   uint32 `json:"end"`
 }
 
+// TrustedCA configures a staged PEM certificate bundle or pinned leaf certificate for an upstream.
 type TrustedCA struct {
 	Name    string `json:"name"`
 	File    string `json:"file"`
 	PinCert bool   `json:"pin_cert,omitempty"`
 }
 
+// RewriteLocation configures a regular-expression replacement for upstream Location headers.
 type RewriteLocation struct {
 	Match   string `json:"match"`
 	Replace string `json:"replace"`
 }
 
+// Handler defines a resolved upstream or local file target for a route.
 type Handler struct {
 	Protocol      string     `json:"protocol"`
 	Hostname      string     `json:"hostname"`

@@ -238,9 +238,9 @@ func selfSignedCert(t *testing.T, hosts []string, notBefore, notAfter time.Time)
 
 // newTLSServerWithCert starts a TLS server on 127.0.0.1 using the supplied cert.
 // Returns (server, port). Caller must call ts.Close().
-func newTLSServerWithCert(t *testing.T, cert tls.Certificate) (*httptest.Server, int) {
+func newTLSServerWithCert(t *testing.T, cert tls.Certificate) int {
 	t.Helper()
-	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	ts.TLS = &tls.Config{
@@ -253,8 +253,11 @@ func newTLSServerWithCert(t *testing.T, cert tls.Certificate) (*httptest.Server,
 	ts.StartTLS()
 	t.Cleanup(ts.Close)
 
-	addr := ts.Listener.Addr().(*net.TCPAddr)
-	return ts, addr.Port
+	addr, ok := ts.Listener.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("listener addr = %T, want *net.TCPAddr", ts.Listener.Addr())
+	}
+	return addr.Port
 }
 
 // --- isLoopbackHandler unit tests ---
@@ -330,7 +333,7 @@ func TestFetchHandlerPeerCertificates_ConnectionRefused(t *testing.T) {
 func TestFetchHandlerPeerCertificates_ValidSelfSigned(t *testing.T) {
 	now := time.Now()
 	cert := selfSignedCert(t, []string{"127.0.0.1"}, now.Add(-time.Hour), now.Add(24*time.Hour))
-	_, port := newTLSServerWithCert(t, cert)
+	port := newTLSServerWithCert(t, cert)
 
 	h := localhostHandler(port)
 	certs, err := fetchHandlerPeerCertificates(h)
@@ -350,7 +353,7 @@ func TestFetchHandlerPeerCertificates_ValidSelfSigned(t *testing.T) {
 func TestFetchHandlerPeerCertificates_ExpiredCert(t *testing.T) {
 	past := time.Now().Add(-365 * 24 * time.Hour)
 	cert := selfSignedCert(t, []string{"127.0.0.1"}, past.Add(-time.Hour), past)
-	_, port := newTLSServerWithCert(t, cert)
+	port := newTLSServerWithCert(t, cert)
 
 	h := localhostHandler(port)
 	certs, err := fetchHandlerPeerCertificates(h)
@@ -373,7 +376,7 @@ func TestFetchHandlerPeerCertificates_ExpiredCert(t *testing.T) {
 func TestFetchHandlerPeerCertificates_WrongHostname(t *testing.T) {
 	now := time.Now()
 	cert := selfSignedCert(t, []string{"wrong.example.com"}, now.Add(-time.Hour), now.Add(24*time.Hour))
-	_, port := newTLSServerWithCert(t, cert)
+	port := newTLSServerWithCert(t, cert)
 
 	h := localhostHandler(port)
 	certs, err := fetchHandlerPeerCertificates(h)
@@ -402,7 +405,7 @@ func TestFetchHandlerPeerCertificates_WrongHostname(t *testing.T) {
 func TestLoopbackInsecure_SelfSignedCert(t *testing.T) {
 	now := time.Now()
 	cert := selfSignedCert(t, []string{"127.0.0.1"}, now.Add(-time.Hour), now.Add(24*time.Hour))
-	_, port := newTLSServerWithCert(t, cert)
+	port := newTLSServerWithCert(t, cert)
 
 	stagedCAs := make(map[string]*stagedTrustedCA)
 	rawURL := fmt.Sprintf("https://127.0.0.1:%d/", port)
@@ -436,7 +439,7 @@ func TestLoopbackAutoDiscovery_NotReachable(t *testing.T) {
 func TestLoopbackAutoDiscovery_ExpiredCert(t *testing.T) {
 	past := time.Now().Add(-365 * 24 * time.Hour)
 	cert := selfSignedCert(t, []string{"127.0.0.1"}, past.Add(-time.Hour), past)
-	_, port := newTLSServerWithCert(t, cert)
+	port := newTLSServerWithCert(t, cert)
 
 	stagedCAs := make(map[string]*stagedTrustedCA)
 	rawURL := fmt.Sprintf("https://127.0.0.1:%d/", port)
@@ -458,7 +461,7 @@ func TestLoopbackAutoDiscovery_ExpiredCert(t *testing.T) {
 func TestLoopbackAutoDiscovery_WrongHostnameCert(t *testing.T) {
 	now := time.Now()
 	cert := selfSignedCert(t, []string{"wrong.example.com"}, now.Add(-time.Hour), now.Add(24*time.Hour))
-	_, port := newTLSServerWithCert(t, cert)
+	port := newTLSServerWithCert(t, cert)
 
 	stagedCAs := make(map[string]*stagedTrustedCA)
 	rawURL := fmt.Sprintf("https://127.0.0.1:%d/", port)
@@ -479,7 +482,7 @@ func TestLoopbackAutoDiscovery_WrongHostnameCert(t *testing.T) {
 func TestLoopbackInsecure_ExpiredCert(t *testing.T) {
 	past := time.Now().Add(-365 * 24 * time.Hour)
 	cert := selfSignedCert(t, []string{"127.0.0.1"}, past.Add(-time.Hour), past)
-	_, port := newTLSServerWithCert(t, cert)
+	port := newTLSServerWithCert(t, cert)
 
 	stagedCAs := make(map[string]*stagedTrustedCA)
 	rawURL := fmt.Sprintf("https://127.0.0.1:%d/", port)
@@ -497,7 +500,7 @@ func TestLoopbackInsecure_ExpiredCert(t *testing.T) {
 func TestLoopbackInsecure_WrongHostnameCert(t *testing.T) {
 	now := time.Now()
 	cert := selfSignedCert(t, []string{"wrong.example.com"}, now.Add(-time.Hour), now.Add(24*time.Hour))
-	_, port := newTLSServerWithCert(t, cert)
+	port := newTLSServerWithCert(t, cert)
 
 	stagedCAs := make(map[string]*stagedTrustedCA)
 	rawURL := fmt.Sprintf("https://127.0.0.1:%d/", port)

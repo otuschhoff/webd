@@ -1,3 +1,4 @@
+// Command webd runs the HTTP/HTTPS reverse proxy daemon.
 package main
 
 import (

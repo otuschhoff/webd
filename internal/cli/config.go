@@ -16,16 +16,19 @@ import (
 	"webd/internal/server"
 )
 
+// TrustedCA configures an explicit CA certificate file used to verify a TLS upstream.
 type TrustedCA struct {
 	Name     string `yaml:"name" json:"name"`
 	CertPath string `yaml:"cert_path" json:"cert_path"`
 }
 
+// RewriteLocation defines a regular-expression replacement applied to upstream Location headers.
 type RewriteLocation struct {
 	Match   string `yaml:"match" json:"match"`
 	Replace string `yaml:"replace" json:"replace"`
 }
 
+// Templates defines reusable IPv4 allow-list and handler URL macros for source YAML configs.
 type Templates struct {
 	IPv4    map[string][]string `yaml:"ipv4,omitempty" json:"ipv4,omitempty"`
 	Handler map[string]string   `yaml:"handler,omitempty" json:"handler,omitempty"`
@@ -62,7 +65,7 @@ func (w *WebsocketValue) UnmarshalYAML(value *yaml.Node) error {
 	case "!!bool":
 		var b bool
 		if err := value.Decode(&b); err != nil {
-			return err
+			return fmt.Errorf("decode websocket boolean: %w", err)
 		}
 		if b {
 			return fmt.Errorf("websocket: true is not valid; omit the field for auto-detection or provide a URL")
@@ -72,7 +75,7 @@ func (w *WebsocketValue) UnmarshalYAML(value *yaml.Node) error {
 	case "!!str", "":
 		var s string
 		if err := value.Decode(&s); err != nil {
-			return err
+			return fmt.Errorf("decode websocket URL: %w", err)
 		}
 		w.url = strings.TrimSpace(s)
 		return nil
@@ -245,88 +248,75 @@ func expandPathGlobVariants(path string) ([]string, error) {
 }
 
 func expandPathToken(input string) ([]string, error) {
-	idxCurly := strings.IndexByte(input, '{')
-	idxSquare := strings.IndexByte(input, '[')
-
-	idx := -1
-	open := byte(0)
-	close := byte(0)
-	kind := ""
-	if idxCurly >= 0 && (idxSquare < 0 || idxCurly < idxSquare) {
-		idx = idxCurly
-		open = '{'
-		close = '}'
-		kind = "curly"
-	} else if idxSquare >= 0 {
-		idx = idxSquare
-		open = '['
-		close = ']'
-		kind = "square"
+	idx, openCh, closeCh, kind := nextExpansionDelimiter(input)
+	if idx < 0 {
+		return []string{input}, nil
 	}
 
-	if idx >= 0 {
-		closeIdx, err := findMatchingDelimiter(input, idx, open, close)
-		if err != nil {
-			return nil, err
-		}
-
-		prefix := input[:idx]
-		suffix := input[closeIdx+1:]
-		expandedSuffix, err := expandPathToken(suffix)
-		if err != nil {
-			return nil, err
-		}
-
-		out := make([]string, 0)
-		if kind == "curly" {
-			options, err := splitBraceOptions(input[idx+1 : closeIdx])
-			if err != nil {
-				return nil, err
-			}
-			for _, opt := range options {
-				for _, s := range expandedSuffix {
-					out = append(out, prefix+opt+s)
-					if len(out) > maxExpandedPathVariants {
-						return nil, fmt.Errorf("too many expanded paths (>%d)", maxExpandedPathVariants)
-					}
-				}
-			}
-			return out, nil
-		}
-
-		items, err := expandBracketClass(input[idx+1 : closeIdx])
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range items {
-			for _, s := range expandedSuffix {
-				out = append(out, prefix+item+s)
-				if len(out) > maxExpandedPathVariants {
-					return nil, fmt.Errorf("too many expanded paths (>%d)", maxExpandedPathVariants)
-				}
-			}
-		}
-		return out, nil
+	closeIdx, err := findMatchingDelimiter(input, idx, openCh, closeCh)
+	if err != nil {
+		return nil, err
 	}
 
-	return []string{input}, nil
+	expandedSuffix, err := expandPathToken(input[closeIdx+1:])
+	if err != nil {
+		return nil, err
+	}
+
+	inner := input[idx+1 : closeIdx]
+	var variants []string
+	if kind == "curly" {
+		variants, err = splitBraceOptions(inner)
+	} else {
+		variants, err = expandBracketClass(inner)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return combinePathVariants(input[:idx], variants, expandedSuffix)
 }
 
-func findMatchingDelimiter(s string, openIdx int, open, close byte) (int, error) {
+func nextExpansionDelimiter(input string) (int, byte, byte, string) {
+	idxCurly := strings.IndexByte(input, '{')
+	idxSquare := strings.IndexByte(input, '[')
+	if idxCurly >= 0 && (idxSquare < 0 || idxCurly < idxSquare) {
+		return idxCurly, '{', '}', "curly"
+	}
+	if idxSquare >= 0 {
+		return idxSquare, '[', ']', "square"
+	}
+	return -1, 0, 0, ""
+}
+
+func combinePathVariants(prefix string, variants, suffixes []string) ([]string, error) {
+	out := make([]string, 0, len(variants)*len(suffixes))
+	for _, v := range variants {
+		for _, s := range suffixes {
+			out = append(out, prefix+v+s)
+			if len(out) > maxExpandedPathVariants {
+				return nil, fmt.Errorf("too many expanded paths (>%d)", maxExpandedPathVariants)
+			}
+		}
+	}
+	return out, nil
+}
+
+func findMatchingDelimiter(s string, openIdx int, openCh, closeCh byte) (int, error) {
 	depth := 0
 	for i := openIdx; i < len(s); i++ {
-		if s[i] == open {
+		if s[i] == openCh {
 			depth++
 			continue
 		}
-		if s[i] == close {
+		if s[i] == closeCh {
 			depth--
 			if depth == 0 {
 				return i, nil
 			}
 		}
 	}
-	return -1, fmt.Errorf("unmatched %q in %q", string(open), s)
+	return -1, fmt.Errorf("unmatched %q in %q", string(openCh), s)
 }
 
 func splitBraceOptions(s string) ([]string, error) {
@@ -440,9 +430,9 @@ func resolveTemplates(cfg *Config) error {
 		r.Handler = resolvedHandler
 
 		if r.Websocket != nil && !r.Websocket.disabled && r.Websocket.url != "" {
-			resolved, err := resolveHandlerTemplateRefs(r.Websocket.url, handlerTemplates, routePathTemplate)
-			if err != nil {
-				return fmt.Errorf("route path=%q websocket template expansion failed: %w", strings.TrimSpace(r.Path), err)
+			resolved, wsErr := resolveHandlerTemplateRefs(r.Websocket.url, handlerTemplates, routePathTemplate)
+			if wsErr != nil {
+				return fmt.Errorf("route path=%q websocket template expansion failed: %w", strings.TrimSpace(r.Path), wsErr)
 			}
 			r.Websocket.url = resolved
 		}
@@ -909,7 +899,7 @@ func normalizeRegexPattern(raw string) string {
 func parseIPv4Address(raw string) (netip.Addr, error) {
 	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
 	if err != nil {
-		return netip.Addr{}, err
+		return netip.Addr{}, fmt.Errorf("parse IPv4 address %q: %w", raw, err)
 	}
 	if !addr.Is4() {
 		return netip.Addr{}, fmt.Errorf("must be IPv4")

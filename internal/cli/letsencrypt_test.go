@@ -289,11 +289,11 @@ func TestEnsureSymlink_Create(t *testing.T) {
 
 	// Create the real file so EvalSymlinks works if needed elsewhere, but
 	// ensureSymlink itself does not require the target to exist.
-	if err := os.WriteFile(filepath.Join(dir, target), []byte("data"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, target), []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := ensureSymlink(linkPath, target); err != nil {
+	if err := ensureSymlink(linkPath, target, 0o750); err != nil {
 		t.Fatalf("ensureSymlink create: %v", err)
 	}
 
@@ -313,13 +313,13 @@ func TestEnsureSymlink_Idempotent(t *testing.T) {
 	target := "real.txt"
 	linkPath := filepath.Join(dir, "link")
 
-	if err := os.WriteFile(filepath.Join(dir, target), []byte("data"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, target), []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureSymlink(linkPath, target); err != nil {
+	if err := ensureSymlink(linkPath, target, 0o750); err != nil {
 		t.Fatalf("first call: %v", err)
 	}
-	if err := ensureSymlink(linkPath, target); err != nil {
+	if err := ensureSymlink(linkPath, target, 0o750); err != nil {
 		t.Fatalf("second (idempotent) call: %v", err)
 	}
 
@@ -347,18 +347,18 @@ func TestEnsureSymlink_UpdateExisting_IsAtomic(t *testing.T) {
 	linkPath := filepath.Join(dir, "link")
 
 	for _, name := range []string{oldTarget, newTarget} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	// Create with old target first.
-	if err := ensureSymlink(linkPath, oldTarget); err != nil {
+	if err := ensureSymlink(linkPath, oldTarget, 0o750); err != nil {
 		t.Fatalf("initial create: %v", err)
 	}
 
 	// Now update to new target.
-	if err := ensureSymlink(linkPath, newTarget); err != nil {
+	if err := ensureSymlink(linkPath, newTarget, 0o750); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 
@@ -378,10 +378,10 @@ func TestEnsureSymlink_NoTempFileLeftOnSuccess(t *testing.T) {
 	target := "real.txt"
 	linkPath := filepath.Join(dir, "link")
 
-	if err := os.WriteFile(filepath.Join(dir, target), []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, target), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureSymlink(linkPath, target); err != nil {
+	if err := ensureSymlink(linkPath, target, 0o750); err != nil {
 		t.Fatalf("ensureSymlink: %v", err)
 	}
 
@@ -403,11 +403,11 @@ func TestEnsureSymlink_BlocksNonSymlinkReplacement(t *testing.T) {
 	linkPath := filepath.Join(dir, "notasymlink")
 
 	// Create a regular file at the link path.
-	if err := os.WriteFile(linkPath, []byte("data"), 0o644); err != nil {
+	if err := os.WriteFile(linkPath, []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	err := ensureSymlink(linkPath, "other.txt")
+	err := ensureSymlink(linkPath, "other.txt", 0o750)
 	if err == nil {
 		t.Fatal("expected error when destination is a regular file, got nil")
 	}
@@ -422,7 +422,7 @@ func TestEnsureSymlink_CreatesParentDirs(t *testing.T) {
 	dir := t.TempDir()
 	linkPath := filepath.Join(dir, "a", "b", "c", "link")
 
-	if err := ensureSymlink(linkPath, "target.txt"); err != nil {
+	if err := ensureSymlink(linkPath, "target.txt", 0o700); err != nil {
 		t.Fatalf("ensureSymlink with missing parents: %v", err)
 	}
 

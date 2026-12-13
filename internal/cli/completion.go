@@ -26,21 +26,25 @@ func addCompletionCommand(rootCmd *cobra.Command) {
 }
 
 func runCompletion(rootCmd *cobra.Command, out io.Writer, shell string) error {
+	var err error
 	switch strings.ToLower(strings.TrimSpace(shell)) {
 	case "bash":
-		return rootCmd.GenBashCompletionV2(out, true)
+		err = rootCmd.GenBashCompletionV2(out, true)
 	case "zsh":
-		return rootCmd.GenZshCompletion(out)
+		err = rootCmd.GenZshCompletion(out)
 	case "fish":
-		return rootCmd.GenFishCompletion(out, true)
+		err = rootCmd.GenFishCompletion(out, true)
 	case "powershell":
-		return rootCmd.GenPowerShellCompletionWithDesc(out)
+		err = rootCmd.GenPowerShellCompletionWithDesc(out)
 	case "csh", "tcsh":
-		_, err := io.WriteString(out, buildCShellCompletion(rootCmd))
-		return err
+		_, err = io.WriteString(out, buildCShellCompletion(rootCmd))
 	default:
 		return fmt.Errorf("unsupported shell %q", shell)
 	}
+	if err != nil {
+		return fmt.Errorf("generate %s completion: %w", shell, err)
+	}
+	return nil
 }
 
 func buildCShellCompletion(rootCmd *cobra.Command) string {

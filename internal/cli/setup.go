@@ -460,17 +460,13 @@ func planSetupUnit(path, desired string, force bool) (*managedFile, error) {
 var systemdVersionRe = regexp.MustCompile(`(?m)^systemd\s+([0-9]+)\b`)
 
 func daemonReload() error {
-	if _, err := exec.LookPath("systemctl"); err != nil {
-		return fmt.Errorf("systemctl not found in PATH; cannot run daemon-reload")
-	}
-	cmd := exec.Command("systemctl", "daemon-reload")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("systemctl daemon-reload failed: %w: %s", err, strings.TrimSpace(string(out)))
+	if _, err := runSystemctl("daemon-reload"); err != nil {
+		return err
 	}
 	return nil
 }
 
-func ensureSystemdVersionForUnit(unitContent string) error {
+func ensureSystemdVersionForUnit(_ string) error {
 	const requiredVersion = 233
 
 	version, err := detectSystemdMajorVersion()
@@ -484,18 +480,13 @@ func ensureSystemdVersionForUnit(unitContent string) error {
 }
 
 func detectSystemdMajorVersion() (int, error) {
-	if _, err := exec.LookPath("systemctl"); err != nil {
-		return 0, fmt.Errorf("systemctl not found in PATH")
-	}
-
-	cmd := exec.Command("systemctl", "--version")
-	out, err := cmd.CombinedOutput()
+	out, err := runSystemctl("--version")
 	if err != nil {
-		return 0, fmt.Errorf("systemctl --version failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return 0, err
 	}
 
 	// Expected output starts with something like: "systemd 252 (252.22-1-...)"
-	m := systemdVersionRe.FindStringSubmatch(string(out))
+	m := systemdVersionRe.FindStringSubmatch(out)
 	if len(m) != 2 {
 		return 0, fmt.Errorf("could not parse systemd version from output: %q", strings.TrimSpace(string(out)))
 	}

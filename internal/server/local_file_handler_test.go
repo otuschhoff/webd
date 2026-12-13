@@ -24,23 +24,23 @@ import (
 //
 // It also creates secret.txt one level above base.
 // Returns (baseDir, secretPath).
-func setupTestFileTree(t *testing.T) (baseDir, secretPath string) {
+func setupTestFileTree(t *testing.T) (string, string) {
 	t.Helper()
 	root := t.TempDir()
-	baseDir = filepath.Join(root, "base")
+	baseDir := filepath.Join(root, "base")
 
-	if err := os.MkdirAll(filepath.Join(baseDir, "subdir"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(baseDir, "subdir"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(baseDir, "file.txt"), []byte("hello"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(baseDir, "file.txt"), []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(baseDir, "subdir", "inner.txt"), []byte("inner"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(baseDir, "subdir", "inner.txt"), []byte("inner"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	secretPath = filepath.Join(root, "secret.txt")
-	if err := os.WriteFile(secretPath, []byte("secret-content"), 0o644); err != nil {
+	secretPath := filepath.Join(root, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("secret-content"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

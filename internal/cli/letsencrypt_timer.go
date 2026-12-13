@@ -23,9 +23,9 @@ var letsEncryptDurationTokenRe = regexp.MustCompile(`([0-9]+)(min|m|w|d|h|s)`)
 const (
 	letsEncryptTimerServiceName        = "webd-letsencrypt-renew.service"
 	letsEncryptTimerUnitName           = "webd-letsencrypt-renew.timer"
-	letsEncryptTimerServicePath        = "/etc/systemd/system/" + letsEncryptTimerServiceName
-	letsEncryptTimerUnitPath           = "/etc/systemd/system/" + letsEncryptTimerUnitName
-	letsEncryptTimerConfigPath         = "/etc/webd/letsencrypt-timer.json"
+	letsEncryptTimerServicePath        = defaultSystemdUnitDir + letsEncryptTimerServiceName
+	letsEncryptTimerUnitPath           = defaultSystemdUnitDir + letsEncryptTimerUnitName
+	letsEncryptTimerConfigPath         = defaultEtcDir + "/letsencrypt-timer.json"
 	defaultLetsEncryptTimerInterval    = "1d"
 	defaultLetsEncryptTimerRenewBefore = "10d"
 )
@@ -44,6 +44,7 @@ type letsEncryptTimerConfig struct {
 	LetsEncrypt LetsEncryptConfig `json:"letsencrypt"`
 }
 
+// LetsEncryptConfig stores the serialized ACME issuance and reload settings for the renewal timer.
 type LetsEncryptConfig struct {
 	Host         string  `json:"host"`
 	Email        string  `json:"email"`
@@ -338,14 +339,14 @@ func writeLetsEncryptTimerConfig(path string, cfg letsEncryptTimerConfig, allowR
 		return false, err
 	}
 	if !allowReplace {
-		if _, err := os.Stat(path); err == nil {
+		if _, statErr := os.Stat(path); statErr == nil {
 			return false, fmt.Errorf("config %s already exists", path)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return false, fmt.Errorf("stat %s: %w", path, err)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return false, fmt.Errorf("stat %s: %w", path, statErr)
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err = os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return false, fmt.Errorf("create config directory for %s: %w", path, err)
 	}
 	changed, err := writeFileAtomic(path, body, 0o640)

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -502,7 +503,7 @@ var localFQDNResolver = localFQDN
 func localFQDN() (string, error) {
 	hostname, err := os.Hostname()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("resolve local hostname: %w", err)
 	}
 	hostname = strings.TrimSpace(hostname)
 	if hostname == "" {
@@ -616,15 +617,19 @@ func ensureLetsEncryptDefaultSymlinks(host string, now time.Time) error {
 		return fmt.Errorf("create key dated dir: %w", err)
 	}
 	for _, link := range layout.links {
-		if err := ensureSymlink(link.path, link.target); err != nil {
+		dirMode := os.FileMode(0o755)
+		if strings.HasPrefix(link.path, acmeKeysBase+string(filepath.Separator)) {
+			dirMode = 0o700
+		}
+		if err := ensureSymlink(link.path, link.target, dirMode); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func ensureSymlink(path, target string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+func ensureSymlink(path, target string, dirMode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), dirMode); err != nil {
 		return fmt.Errorf("create symlink directory for %s: %w", path, err)
 	}
 	info, err := os.Lstat(path)
@@ -640,10 +645,14 @@ func ensureSymlink(path, target string) error {
 		return fmt.Errorf("lstat %s: %w", path, err)
 	}
 
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Errorf("generate temp symlink suffix for %s: %w", path, err)
+	}
 	// Create a temporary symlink then atomically rename it over the destination.
 	// This avoids the TOCTOU window between removing the old symlink and creating
 	// the new one: os.Rename is atomic on Linux and macOS (same filesystem).
-	tmpPath := fmt.Sprintf("%s.symtmp%d", path, os.Getpid())
+	tmpPath := fmt.Sprintf("%s.symtmp-%s", path, hex.EncodeToString(rnd[:]))
 	if err := os.Symlink(target, tmpPath); err != nil {
 		return fmt.Errorf("create temp symlink for %s: %w", path, err)
 	}

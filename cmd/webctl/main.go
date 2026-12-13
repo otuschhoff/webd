@@ -1,3 +1,4 @@
+// Command webctl provides control-plane operations for managing webd.
 package main
 
 import (

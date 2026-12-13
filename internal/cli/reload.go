@@ -320,7 +320,7 @@ func stageConfigArtifact(opts Options, uid, gid int) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("build runtime config: %w", err)
 	}
-	if err := app.ValidateRuntimeConfig(runtimeCfg); err != nil {
+	if err = app.ValidateRuntimeConfig(runtimeCfg); err != nil {
 		return false, fmt.Errorf("validate generated runtime config against json schema: %w", err)
 	}
 
@@ -393,12 +393,12 @@ func buildRuntimeConfig(cfg *Config, uid, gid int, stagedCAs map[string]*stagedT
 		}
 
 		var wsURL string
-		if route.Websocket.IsDisabled() {
-			// explicitly disabled; wsURL stays empty
-		} else if override := route.Websocket.URL(); override != "" {
-			wsURL = override
-		} else if derived, ok := autoWebsocketURL(route.Handler); ok {
-			wsURL = derived
+		if !route.Websocket.IsDisabled() {
+			if override := route.Websocket.URL(); override != "" {
+				wsURL = override
+			} else if derived, ok := autoWebsocketURL(route.Handler); ok {
+				wsURL = derived
+			}
 		}
 
 		var wsHandler *server.Handler
@@ -1018,9 +1018,9 @@ func validateTLSBundleOrder(certPath string) error {
 }
 
 func copyFileAtomicOwned(src, dst string, mode os.FileMode, uid, gid int) (bool, error) {
-	content, err := os.ReadFile(src)
+	content, err := os.ReadFile(src) //nolint:gosec // Operator-configured source TLS certificate/key path.
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("read %s: %w", src, err)
 	}
 
 	return writeFileAtomicOwned(dst, content, mode, uid, gid)

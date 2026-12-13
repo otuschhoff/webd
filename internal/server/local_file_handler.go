@@ -266,19 +266,21 @@ func serveDirectoryListing(w http.ResponseWriter, r *http.Request, root *os.Root
 }
 
 func renderDirectoryListingComponent(urlPath string, rows []localDirEntry) templ.Component {
-	return templ.ComponentFunc(func(ctx context.Context, w io.Writer) error {
+	return templ.ComponentFunc(func(_ context.Context, w io.Writer) error {
 		if _, err := io.WriteString(w, "<!doctype html><html><head><meta charset=\"utf-8\"><title>Directory listing</title><style>body{font-family:sans-serif;margin:24px;}table{border-collapse:collapse;width:100%;}th,td{border:1px solid #ddd;padding:8px;text-align:left;}th{background:#f3f3f3;}tr:nth-child(even){background:#fafafa;}a{text-decoration:none;}</style></head><body>"); err != nil {
-			return err
+			return fmt.Errorf("write directory listing header: %w", err)
 		}
 		if _, err := io.WriteString(w, "<h1>Directory listing for "+templ.EscapeString(urlPath)+"</h1><table><thead><tr><th>Name</th><th>Type</th><th>Size (bytes)</th><th>Modified (UTC)</th></tr></thead><tbody>"); err != nil {
-			return err
+			return fmt.Errorf("write directory listing table header: %w", err)
 		}
 		for _, row := range rows {
 			if _, err := io.WriteString(w, "<tr><td><a href=\""+templ.EscapeString(row.Href)+"\">"+templ.EscapeString(row.Name)+"</a></td><td>"+templ.EscapeString(row.Type)+"</td><td>"+templ.EscapeString(row.Size)+"</td><td>"+templ.EscapeString(row.ModTime)+"</td></tr>"); err != nil {
-				return err
+				return fmt.Errorf("write directory listing row: %w", err)
 			}
 		}
-		_, err := io.WriteString(w, "</tbody></table></body></html>")
-		return err
+		if _, err := io.WriteString(w, "</tbody></table></body></html>"); err != nil {
+			return fmt.Errorf("write directory listing footer: %w", err)
+		}
+		return nil
 	})
 }

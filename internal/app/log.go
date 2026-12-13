@@ -9,6 +9,7 @@ import (
 	"os"
 )
 
+// LoggerSet groups the operational, error, and optional access syslog loggers.
 type LoggerSet struct {
 	Ops     *log.Logger
 	Error   *log.Logger
@@ -16,6 +17,7 @@ type LoggerSet struct {
 	closers []io.Closer
 }
 
+// New creates syslog-backed loggers for a daemon component.
 func New(component string, includeAccess bool) (*LoggerSet, error) {
 	return newWithMirror(component, includeAccess, nil)
 }
@@ -62,6 +64,7 @@ func newWithMirror(component string, includeAccess bool, mirror io.Writer) (*Log
 	return ls, nil
 }
 
+// Close closes all underlying syslog writers.
 func (l *LoggerSet) Close() error {
 	var result error
 	for _, c := range l.closers {
@@ -79,8 +82,13 @@ func closeLogWriter(closer io.Closer) error {
 	return nil
 }
 
+const (
+	jailedSyslogSocketPath = "/run/webd/dev/log"
+	hostSyslogSocketPath   = "/dev/log"
+)
+
 func newLogger(tag string, severity syslog.Priority, mirror io.Writer) (*log.Logger, io.Closer, error) {
-	writer, err := dialSyslogWriter(syslog.LOG_DAEMON|severity, tag, "/run/webd/dev/log", "/dev/log")
+	writer, err := dialSyslogWriter(syslog.LOG_DAEMON|severity, tag, jailedSyslogSocketPath, hostSyslogSocketPath)
 	if err != nil {
 		return nil, nil, err
 	}

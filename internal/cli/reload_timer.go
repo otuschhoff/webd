@@ -19,8 +19,8 @@ var humanIntervalTokenRe = regexp.MustCompile(`([0-9]+)([dhms])`)
 const (
 	reloadTimerServiceName   = "webd-local-tls-update.service"
 	reloadTimerUnitName      = "webd-local-tls-update.timer"
-	reloadTimerServicePath   = "/etc/systemd/system/" + reloadTimerServiceName
-	reloadTimerUnitPath      = "/etc/systemd/system/" + reloadTimerUnitName
+	reloadTimerServicePath   = defaultSystemdUnitDir + reloadTimerServiceName
+	reloadTimerUnitPath      = defaultSystemdUnitDir + reloadTimerUnitName
 	defaultReloadTimerPeriod = "1d"
 )
 
@@ -158,7 +158,7 @@ func runReloadTimerShow(w io.Writer) error {
 	}
 
 	report.WriteString("systemd state:\n")
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue

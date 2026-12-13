@@ -15,6 +15,7 @@ const (
 	defaultInstallRootDir    = "/opt/" + defaultAppName
 	defaultEtcDir            = "/etc/" + defaultAppName
 	defaultRuntimeDir        = "/run/" + defaultAppName
+	defaultSystemdUnitDir    = "/etc/systemd/system/"
 	defaultInstallCurrentDir = defaultInstallRootDir + "/current"
 	defaultLibexecDir        = defaultInstallCurrentDir + "/libexec"
 	defaultSbinDir           = defaultInstallCurrentDir + "/sbin"
@@ -41,7 +42,7 @@ const (
 	DefaultHTTPSAddr           = ":443"
 	DefaultBinaryPath          = defaultLibexecDir + "/webd"
 	DefaultWebctlPath          = defaultSbinDir + "/webctl"
-	DefaultServicePath         = "/etc/systemd/system/" + defaultAppName + ".service"
+	DefaultServicePath         = defaultSystemdUnitDir + defaultAppName + ".service"
 )
 
 // ServiceUnitContent is the desired systemd unit file content written by setup.

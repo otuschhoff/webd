@@ -427,19 +427,22 @@ func newHelpCommand(rootCmd *cobra.Command) *cobra.Command {
 		SilenceErrors: true,
 		GroupID:       "info",
 		Args:          cobra.ArbitraryArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(_ *cobra.Command, args []string) error {
 			helpTarget := rootCmd
 			if len(args) > 0 {
 				found, remaining, err := rootCmd.Find(args)
 				if err != nil {
-					return err
+					return fmt.Errorf("find help target: %w", err)
 				}
 				if err := cobra.NoArgs(found, remaining); err != nil {
 					return fmt.Errorf("help: %w", err)
 				}
 				helpTarget = found
 			}
-			return helpTarget.Help()
+			if err := helpTarget.Help(); err != nil {
+				return fmt.Errorf("render help: %w", err)
+			}
+			return nil
 		},
 	}
 }

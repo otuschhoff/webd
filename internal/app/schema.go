@@ -347,16 +347,17 @@ const runtimeConfigSchemaJSON = `{
   }
 }`
 
+//nolint:gochecknoglobals // Compiled embedded JSON schemas are immutable and initialized once.
 var (
-	sourceOnce sync.Once
-	sourceRS   *gjsonschema.Resolved
-	sourceErr  error
-
-	runtimeOnce sync.Once
-	runtimeRS   *gjsonschema.Resolved
-	runtimeErr  error
+	sourceResolved = sync.OnceValues(func() (*gjsonschema.Resolved, error) {
+		return resolveSchema(sourceConfigSchemaJSON)
+	})
+	runtimeResolved = sync.OnceValues(func() (*gjsonschema.Resolved, error) {
+		return resolveSchema(runtimeConfigSchemaJSON)
+	})
 )
 
+// ValidateSourceConfig validates a source YAML configuration value against the embedded JSON schema.
 func ValidateSourceConfig(instance any) error {
 	rs, err := sourceResolved()
 	if err != nil {
@@ -372,6 +373,7 @@ func ValidateSourceConfig(instance any) error {
 	return nil
 }
 
+// ValidateRuntimeConfig validates a runtime JSON configuration value against the embedded JSON schema.
 func ValidateRuntimeConfig(instance any) error {
 	rs, err := runtimeResolved()
 	if err != nil {
@@ -409,27 +411,13 @@ func normalizeSchemaInstance(instance any) (any, error) {
 	}
 	b, err := json.Marshal(instance)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("marshal schema instance: %w", err)
 	}
 	var normalized any
 	if err := json.Unmarshal(b, &normalized); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("unmarshal schema instance: %w", err)
 	}
 	return normalized, nil
-}
-
-func sourceResolved() (*gjsonschema.Resolved, error) {
-	sourceOnce.Do(func() {
-		sourceRS, sourceErr = resolveSchema(sourceConfigSchemaJSON)
-	})
-	return sourceRS, sourceErr
-}
-
-func runtimeResolved() (*gjsonschema.Resolved, error) {
-	runtimeOnce.Do(func() {
-		runtimeRS, runtimeErr = resolveSchema(runtimeConfigSchemaJSON)
-	})
-	return runtimeRS, runtimeErr
 }
 
 func resolveSchema(schemaJSON string) (*gjsonschema.Resolved, error) {

@@ -516,15 +516,15 @@ func readBootTimeUnix() (int64, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("scan /proc/stat: %w", err)
 	}
 	return 0, fmt.Errorf("btime not found in /proc/stat")
 }
 
 func execCommand(name string, args ...string) (string, error) {
-	b, err := exec.Command(name, args...).Output()
+	b, err := exec.Command(name, args...).Output() //nolint:gosec // Internal helper invoked with fixed system utilities.
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("exec %s: %w", name, err)
 	}
 	return string(b), nil
 }

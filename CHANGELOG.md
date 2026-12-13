@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.1.3] - 2026-12-13
+
+### Security
+- Harden `ensureSymlink` with explicit directory modes (`0o700` for private key directories, `0o755` for public certificate directories) and `crypto/rand` temporary symlink suffixes instead of predictable PID-based names.
+- Tighten `letsencrypt-timer` configuration parent directory creation to `0o750`.
+
+### Performance
+- Replace full-body `spliceHTML` copying in HTML `<base href>` rewriting with zero-copy `planBaseHrefSplice` + `io.MultiReader`, cutting 1 MiB HTML rewrite heap usage in half (`2.20 MB/op` → `1.13 MB/op`).
+
+### Changed
+- Replace package-level schema sync globals in `internal/app/schema.go` with `sync.OnceValues`.
+- Deduplicate systemd command execution in `internal/cli/setup.go` via `runSystemctl`, share `defaultSystemdUnitDir`, and name syslog socket constants in `internal/app/log.go`.
+- Refactor `expandPathToken` into smaller helpers and rename built-in-shadowing `close` variables.
+- Eliminate all remaining `wrapcheck`, `govet` shadow, `forcetypeassert`, `nonamedreturns`, and `unparam` diagnostics across the repository, and add missing package/exported doc comments (including `Version` to fix the `v0.1.2` CI lint gate).
+
 ## [v0.1.2] - 2026-12-13
 
 ### Security
