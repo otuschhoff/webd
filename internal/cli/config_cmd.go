@@ -71,7 +71,7 @@ func newConfigCommand(runOpts *server.RunOptions) *cobra.Command {
 		Short:         "Inspect and modify source YAML configuration",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		GroupID:       "ops",
+		GroupID:       cmdGroupOps,
 	}
 
 	cfgListCmd := &cobra.Command{

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.1.4] - 2026-12-13
+
+### Changed
+- Refactor `internal/cli/args.go` by splitting `newControlCommand` into focused per-command constructors (`newVersionCommand`, `newReloadCommand`, `newReloadTimerCommand`, `newCheckCommand`, `newSetupCommand`, `newLetsEncryptCommand`, `newLetsEncryptTimerCommand`).
+- Eliminate shared mutable flag/option state across `reload-timer` and `letsencrypt-timer` subcommands.
+- Deduplicate reload option copying (`applyRunOptionsToReload`) and Let's Encrypt flag registration (`bindLetsEncryptFlags`), and extract named command-group/flag/prefix constants shared with `internal/cli/config_cmd.go`.
+- Align `webctl reload` error/usage silencing with sibling commands, guard `commandWriter` with a `sync.Mutex` and wrapped write errors, wrap `cmd.Help()` in `setControlArgs`, buffer `version` output via `strings.Builder` + `io.WriteString`, and modernize sorting/cloning with `slices.Clone` and `slices.SortFunc`.
+
 ## [v0.1.3] - 2026-12-13
 
 ### Security

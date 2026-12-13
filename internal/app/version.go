@@ -7,7 +7,7 @@ import (
 )
 
 // Version is the semantic version of webd and webctl.
-const Version = "v0.1.3"
+const Version = "v0.1.4"
 
 // BuildTime and CommitSHA are build metadata values populated at link time.
 var (
