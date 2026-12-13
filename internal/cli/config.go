@@ -10,10 +10,10 @@ import (
 	"sort"
 	"strings"
 
+	"gopkg.in/yaml.v3"
+
 	"webd/internal/app"
 	"webd/internal/server"
-
-	"gopkg.in/yaml.v3"
 )
 
 type TrustedCA struct {
@@ -400,8 +400,10 @@ func expandBracketClass(classBody string) ([]string, error) {
 	return items, nil
 }
 
-var handlerTemplateRefRe = regexp.MustCompile(`\$\{\s*([A-Za-z0-9_.-]+)\s*\}`)
-var ipv4TemplateRefRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}`)
+var (
+	handlerTemplateRefRe = regexp.MustCompile(`\$\{\s*([A-Za-z0-9_.-]+)\s*\}`)
+	ipv4TemplateRefRe    = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}`)
+)
 
 func resolveTemplates(cfg *Config) error {
 	if cfg == nil {
@@ -958,8 +960,8 @@ func translateAllowedIPv4(entries []string) ([]server.IPv4Range, error) {
 			start := ipv4ToUint32(masked.Addr())
 			bits := masked.Bits()
 			hostMask := uint32(0)
-			if bits < 32 {
-				hostMask = (1 << uint32(32-bits)) - 1
+			if bits >= 0 && bits < 32 {
+				hostMask = (1 << uint(32-bits)) - 1
 			}
 			ranges = append(ranges, server.IPv4Range{Start: start, End: start | hostMask})
 			continue

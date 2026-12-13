@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"time"
 )
+
+var humanIntervalTokenRe = regexp.MustCompile(`([0-9]+)([dhms])`)
 
 const (
 	reloadTimerServiceName   = "webd-local-tls-update.service"
@@ -216,11 +219,11 @@ func planUnitFile(path, content string, onlyIfAbsent bool) (*managedFile, error)
 }
 
 func configuredReloadTimerInterval(path string) (string, error) {
-	file, err := os.Open(path)
+	file, err := os.Open(path) //nolint:gosec // Reads managed systemd timer unit path.
 	if err != nil {
 		return "", fmt.Errorf("open %s: %w", path, err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -274,54 +277,8 @@ func parseHumanInterval(input string) (int64, error) {
 		return 0, fmt.Errorf("interval must not be empty")
 	}
 
-	tokenRe := regexp.MustCompile(`([0-9]+)([dhms])`)
-	matches := tokenRe.FindAllStringSubmatchIndex(value, -1)
-	if len(matches) > 0 {
-		consumed := 0
-		var total int64
-		for _, m := range matches {
-			if m[0] != consumed {
-				return 0, fmt.Errorf("invalid interval format")
-			}
-			amountStr := value[m[2]:m[3]]
-			unit := value[m[4]:m[5]]
-			consumed = m[1]
-
-			amount, err := strconv.ParseInt(amountStr, 10, 64)
-			if err != nil {
-				return 0, fmt.Errorf("parse interval amount %q: %w", amountStr, err)
-			}
-			if amount <= 0 {
-				return 0, fmt.Errorf("interval components must be > 0")
-			}
-
-			var mul int64
-			switch unit {
-			case "d":
-				mul = 24 * 60 * 60
-			case "h":
-				mul = 60 * 60
-			case "m":
-				mul = 60
-			case "s":
-				mul = 1
-			default:
-				return 0, fmt.Errorf("unsupported interval unit %q", unit)
-			}
-
-			if amount > (1<<63-1)/mul {
-				return 0, fmt.Errorf("interval is too large")
-			}
-			total += amount * mul
-		}
-
-		if consumed != len(value) {
-			return 0, fmt.Errorf("invalid interval format")
-		}
-		if total <= 0 {
-			return 0, fmt.Errorf("interval must be > 0")
-		}
-		return total, nil
+	if matches := humanIntervalTokenRe.FindAllStringSubmatchIndex(value, -1); len(matches) > 0 {
+		return sumHumanIntervalTokens(value, matches)
 	}
 
 	d, err := time.ParseDuration(value)
@@ -332,6 +289,59 @@ func parseHumanInterval(input string) (int64, error) {
 		return 0, fmt.Errorf("interval must be > 0")
 	}
 	return int64(d / time.Second), nil
+}
+
+func sumHumanIntervalTokens(value string, matches [][]int) (int64, error) {
+	consumed := 0
+	var total int64
+	for _, m := range matches {
+		if m[0] != consumed {
+			return 0, fmt.Errorf("invalid interval format")
+		}
+		amountStr := value[m[2]:m[3]]
+		unit := value[m[4]:m[5]]
+		consumed = m[1]
+
+		amount, err := strconv.ParseInt(amountStr, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("parse interval amount %q: %w", amountStr, err)
+		}
+		if amount <= 0 {
+			return 0, fmt.Errorf("interval components must be > 0")
+		}
+
+		mul, ok := humanIntervalUnitSeconds(unit)
+		if !ok {
+			return 0, fmt.Errorf("unsupported interval unit %q", unit)
+		}
+		if amount > (math.MaxInt64-total)/mul {
+			return 0, fmt.Errorf("interval is too large")
+		}
+		total += amount * mul
+	}
+
+	if consumed != len(value) {
+		return 0, fmt.Errorf("invalid interval format")
+	}
+	if total <= 0 {
+		return 0, fmt.Errorf("interval must be > 0")
+	}
+	return total, nil
+}
+
+func humanIntervalUnitSeconds(unit string) (int64, bool) {
+	switch unit {
+	case "d":
+		return 24 * 60 * 60, true
+	case "h":
+		return 60 * 60, true
+	case "m":
+		return 60, true
+	case "s":
+		return 1, true
+	default:
+		return 0, false
+	}
 }
 
 func runSystemctl(args ...string) (string, error) {

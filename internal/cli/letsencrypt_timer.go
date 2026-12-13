@@ -1,19 +1,24 @@
 package cli
 
 import (
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"webd/internal/app"
 )
+
+const secondsPerDay = 24 * 60 * 60
+
+var letsEncryptDurationTokenRe = regexp.MustCompile(`([0-9]+)(min|m|w|d|h|s)`)
 
 const (
 	letsEncryptTimerServiceName        = "webd-letsencrypt-renew.service"
@@ -402,7 +407,7 @@ func quoteSystemdArgument(arg string) string {
 
 func buildLetsEncryptTimerUnit(intervalSeconds int64) string {
 	schedule := "OnCalendar=daily\nPersistent=true"
-	if intervalSeconds != 86400 {
+	if intervalSeconds != secondsPerDay {
 		schedule = fmt.Sprintf("OnActiveSec=%ds\nOnUnitActiveSec=%ds", intervalSeconds, intervalSeconds)
 	}
 	return fmt.Sprintf(`[Unit]
@@ -424,8 +429,7 @@ func parseLetsEncryptTimerDuration(input string) (time.Duration, error) {
 		return 0, fmt.Errorf("duration must not be empty")
 	}
 
-	tokenRe := regexp.MustCompile(`([0-9]+)(min|m|w|d|h|s)`)
-	matches := tokenRe.FindAllStringSubmatchIndex(value, -1)
+	matches := letsEncryptDurationTokenRe.FindAllStringSubmatchIndex(value, -1)
 	if len(matches) == 0 {
 		return 0, fmt.Errorf("invalid duration; use values like 10d, 1w, 2m, 12h, 30min")
 	}
@@ -466,7 +470,7 @@ func parseLetsEncryptTimerDuration(input string) (time.Duration, error) {
 			return 0, fmt.Errorf("unsupported unit %q", unit)
 		}
 
-		if amount > int64((1<<63-1-total)/mul) {
+		if amount > int64((time.Duration(math.MaxInt64)-total)/mul) {
 			return 0, fmt.Errorf("duration is too large")
 		}
 		total += time.Duration(amount) * mul
@@ -482,28 +486,18 @@ func parseLetsEncryptTimerDuration(input string) (time.Duration, error) {
 }
 
 func readLeafCertificateNotAfter(certPath string) (time.Time, error) {
-	content, err := os.ReadFile(certPath)
+	content, err := os.ReadFile(certPath) //nolint:gosec // Operator-configured TLS certificate path.
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, fmt.Errorf("read cert %s: %w", certPath, err)
 	}
-
-	for len(content) > 0 {
-		var block *pem.Block
-		block, content = pem.Decode(content)
-		if block == nil {
-			break
+	certs, err := app.ParseCertificatesFromPEM(content)
+	if err != nil {
+		if errors.Is(err, app.ErrNoPEMCertificates) {
+			return time.Time{}, fmt.Errorf("no PEM certificate found in %s: %w", certPath, err)
 		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("parse cert: %w", err)
-		}
-		return cert.NotAfter, nil
+		return time.Time{}, fmt.Errorf("parse cert %s: %w", certPath, err)
 	}
-
-	return time.Time{}, fmt.Errorf("no PEM certificate found")
+	return certs[0].NotAfter, nil
 }
 
 func displayValue(value, fallback string) string {
@@ -517,7 +511,7 @@ func displayValue(value, fallback string) string {
 func defaultLetsEncryptActiveCertPath(host string) string {
 	fqdn := strings.TrimSuffix(strings.TrimSpace(host), ".")
 	if fqdn == "" {
-		return "/etc/pki/tls/certs/self.crt"
+		return DefaultTLSSourceCertPath
 	}
-	return filepath.Join("/etc/pki/tls/certs", fqdn+".crt")
+	return filepath.Join(filepath.Dir(DefaultTLSSourceCertPath), fqdn+".crt")
 }

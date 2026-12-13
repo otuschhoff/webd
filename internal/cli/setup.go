@@ -371,10 +371,10 @@ func ensureWebctlSbinPath(webctlPath string) error {
 }
 
 func generateShellCompletion(webctlPath, shell string) (string, error) {
-	cmd := exec.Command(webctlPath, "completion", shell)
+	cmd := exec.Command(webctlPath, "completion", shell) //nolint:gosec // Validated sbin/webctl executable with fixed completion subcommand.
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("generate %s completion using %s: %v: %s", shell, webctlPath, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("generate %s completion using %s: %w: %s", shell, webctlPath, err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
 }
@@ -457,13 +457,15 @@ func planSetupUnit(path, desired string, force bool) (*managedFile, error) {
 	}, nil
 }
 
+var systemdVersionRe = regexp.MustCompile(`(?m)^systemd\s+([0-9]+)\b`)
+
 func daemonReload() error {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return fmt.Errorf("systemctl not found in PATH; cannot run daemon-reload")
 	}
 	cmd := exec.Command("systemctl", "daemon-reload")
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("systemctl daemon-reload failed: %v: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("systemctl daemon-reload failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -489,12 +491,11 @@ func detectSystemdMajorVersion() (int, error) {
 	cmd := exec.Command("systemctl", "--version")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return 0, fmt.Errorf("systemctl --version failed: %v: %s", err, strings.TrimSpace(string(out)))
+		return 0, fmt.Errorf("systemctl --version failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 
 	// Expected output starts with something like: "systemd 252 (252.22-1-...)"
-	re := regexp.MustCompile(`(?m)^systemd\s+([0-9]+)\b`)
-	m := re.FindStringSubmatch(string(out))
+	m := systemdVersionRe.FindStringSubmatch(string(out))
 	if len(m) != 2 {
 		return 0, fmt.Errorf("could not parse systemd version from output: %q", strings.TrimSpace(string(out)))
 	}

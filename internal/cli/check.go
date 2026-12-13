@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +19,11 @@ import (
 
 	"webd/internal/app"
 	"webd/internal/server"
+)
+
+const (
+	checkTCPDialTimeout = 3 * time.Second
+	checkTLSDialTimeout = 4 * time.Second
 )
 
 type portProcessInfo struct {
@@ -97,11 +101,7 @@ func checkListenPorts(opts server.RunOptions) checkResult {
 func checkBindPort(label, addr string) checkResult {
 	// Check existing listeners via /proc rather than bind attempts, so low ports can
 	// be checked by non-root users without permission-denied false positives.
-	_, portStr, splitErr := net.SplitHostPort(addr)
-	if splitErr != nil {
-		portStr = strings.TrimPrefix(addr, ":")
-	}
-	port, convErr := strconv.Atoi(portStr)
+	port, convErr := parsePort(addr)
 	if convErr != nil {
 		return checkResult{failLines: []string{fmt.Sprintf("%s %s: port parse failed: %v", label, addr, convErr)}}
 	}
@@ -156,31 +156,19 @@ func checkHandlers(cfg *Config) checkResult {
 
 		switch strings.ToLower(u.Scheme) {
 		case "http", "ws":
-			conn, err := net.DialTimeout("tcp", hostPort, 3*time.Second)
-			if err != nil {
-				result.failLines = append(result.failLines, fmt.Sprintf("%s TCP handshake failed: %v", raw, err))
+			conn, dialErr := net.DialTimeout("tcp", hostPort, checkTCPDialTimeout)
+			if dialErr != nil {
+				result.failLines = append(result.failLines, fmt.Sprintf("%s TCP handshake failed: %v", raw, dialErr))
 				continue
 			}
 			_ = conn.Close()
 			result.okLines = append(result.okLines, fmt.Sprintf("handler %s: TCP handshake OK", raw))
 		case "https", "wss":
-			dialer := &net.Dialer{Timeout: 4 * time.Second}
-			tlsConfig := &tls.Config{InsecureSkipVerify: true}
-			if route.TrustedCA != nil {
-				pool, poolErr := loadTrustedCAPool(route.TrustedCA.CertPath)
-				if poolErr != nil {
-					result.failLines = append(result.failLines, fmt.Sprintf("%s trusted_ca load failed: %v", raw, poolErr))
-					continue
-				}
-				tlsConfig = &tls.Config{ServerName: u.Hostname(), RootCAs: pool}
+			if okLine, failLine := probeTLSHandler(raw, hostPort, u.Hostname(), route); failLine != "" {
+				result.failLines = append(result.failLines, failLine)
+			} else {
+				result.okLines = append(result.okLines, okLine)
 			}
-			conn, err := tls.DialWithDialer(dialer, "tcp", hostPort, tlsConfig)
-			if err != nil {
-				result.failLines = append(result.failLines, fmt.Sprintf("%s TLS handshake failed: %v", raw, err))
-				continue
-			}
-			_ = conn.Close()
-			result.okLines = append(result.okLines, fmt.Sprintf("handler %s: TLS handshake OK", raw))
 		default:
 			result.failLines = append(result.failLines, fmt.Sprintf("%s unsupported scheme %q", raw, u.Scheme))
 		}
@@ -189,18 +177,33 @@ func checkHandlers(cfg *Config) checkResult {
 	return result
 }
 
-func loadTrustedCAPool(certPath string) (*x509.CertPool, error) {
-	pemBytes, err := os.ReadFile(certPath)
+func probeTLSHandler(raw, hostPort, hostname string, route Route) (string, string) {
+	dialer := &net.Dialer{Timeout: checkTLSDialTimeout}
+	tlsConfig := &tls.Config{
+		ServerName: hostname,
+		MinVersion: tls.VersionTLS12,
+	}
+	if route.TrustedCA != nil {
+		pool, poolErr := loadTrustedCAPool(route.TrustedCA.CertPath)
+		if poolErr != nil {
+			return "", fmt.Sprintf("%s trusted_ca load failed: %v", raw, poolErr)
+		}
+		tlsConfig.RootCAs = pool
+	} else if route.Insecure {
+		tlsConfig.InsecureSkipVerify = true
+	}
+	conn, err := tls.DialWithDialer(dialer, "tcp", hostPort, tlsConfig)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", certPath, err)
+		return "", fmt.Sprintf("%s TLS handshake failed: %v", raw, err)
 	}
+	_ = conn.Close()
+	return fmt.Sprintf("handler %s: TLS handshake OK", raw), ""
+}
 
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
-	if ok := pool.AppendCertsFromPEM(pemBytes); !ok {
-		return nil, fmt.Errorf("no PEM certificates found in %s", certPath)
+func loadTrustedCAPool(certPath string) (*x509.CertPool, error) {
+	pool, err := app.LoadTrustedCertPool(certPath)
+	if err != nil {
+		return nil, fmt.Errorf("load trusted CA pool: %w", err)
 	}
 	return pool, nil
 }
@@ -219,8 +222,8 @@ func checkTLSMaterials(certPath, keyPath string) checkResult {
 		return result
 	}
 
-	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
-		result.failLines = append(result.failLines, fmt.Sprintf("tls cert/key mismatch or parse failure: %v", err))
+	if _, pairErr := tls.X509KeyPair(certPEM, keyPEM); pairErr != nil {
+		result.failLines = append(result.failLines, fmt.Sprintf("tls cert/key mismatch or parse failure: %v", pairErr))
 	}
 
 	certs, parseErr := parseCertificatesFromPEM(certPEM)
@@ -232,10 +235,8 @@ func checkTLSMaterials(certPath, keyPath string) checkResult {
 	leaf := certs[0]
 	if len(certs) < 2 {
 		result.failLines = append(result.failLines, "tls cert chain check failed: bundle must contain leaf cert followed by issuing sub-CA/intermediate cert")
-	} else {
-		if err := leaf.CheckSignatureFrom(certs[1]); err != nil {
-			result.failLines = append(result.failLines, fmt.Sprintf("tls chain check failed: leaf cert is not signed by next cert in bundle: %v", err))
-		}
+	} else if sigErr := leaf.CheckSignatureFrom(certs[1]); sigErr != nil {
+		result.failLines = append(result.failLines, fmt.Sprintf("tls chain check failed: leaf cert is not signed by next cert in bundle: %v", sigErr))
 	}
 
 	for i := 0; i < len(certs)-1; i++ {
@@ -245,8 +246,8 @@ func checkTLSMaterials(certPath, keyPath string) checkResult {
 			result.failLines = append(result.failLines, fmt.Sprintf("tls chain ordering issue at position %d: issuer of cert[%d] does not match subject of cert[%d]", i, i, i+1))
 			continue
 		}
-		if err := child.CheckSignatureFrom(parent); err != nil {
-			result.failLines = append(result.failLines, fmt.Sprintf("tls chain signature check failed between cert[%d] and cert[%d]: %v", i, i+1, err))
+		if sigErr := child.CheckSignatureFrom(parent); sigErr != nil {
+			result.failLines = append(result.failLines, fmt.Sprintf("tls chain signature check failed between cert[%d] and cert[%d]: %v", i, i+1, sigErr))
 		}
 	}
 
@@ -277,26 +278,9 @@ func checkTLSMaterials(certPath, keyPath string) checkResult {
 }
 
 func parseCertificatesFromPEM(certPEM []byte) ([]*x509.Certificate, error) {
-	remaining := certPEM
-	certs := make([]*x509.Certificate, 0)
-	for {
-		block, rest := pem.Decode(remaining)
-		if block == nil {
-			break
-		}
-		remaining = rest
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("tls cert parse failed: %v", err)
-		}
-		certs = append(certs, cert)
-	}
-
-	if len(certs) == 0 {
-		return nil, fmt.Errorf("tls cert parse failed: no CERTIFICATE blocks found")
+	certs, err := app.ParseCertificatesFromPEM(certPEM)
+	if err != nil {
+		return nil, fmt.Errorf("tls cert parse failed: %w", err)
 	}
 	return certs, nil
 }
@@ -496,7 +480,7 @@ func readProcessStartTime(pid int) string {
 		return "unknown"
 	}
 	clkTck := int64(100)
-	if out, err := execCommand("getconf", "CLK_TCK"); err == nil {
+	if out, cmdErr := execCommand("getconf", "CLK_TCK"); cmdErr == nil {
 		if v, convErr := strconv.ParseInt(strings.TrimSpace(out), 10, 64); convErr == nil && v > 0 {
 			clkTck = v
 		}
@@ -512,9 +496,9 @@ func readProcessStartTime(pid int) string {
 func readBootTimeUnix() (int64, error) {
 	f, err := os.Open("/proc/stat")
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("open /proc/stat: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {

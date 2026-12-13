@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/x509"
 	"fmt"
 	"html"
@@ -13,15 +14,16 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
-	"os"
 	"path"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"webd/internal/app"
 )
 
 type routeProxy struct {
@@ -131,8 +133,8 @@ func buildRouteProxies(cfg *Config, errLog *log.Logger) ([]routeProxy, error) {
 		}
 	}
 
-	sort.Slice(routes, func(i, j int) bool {
-		return len(routes[i].prefix) > len(routes[j].prefix)
+	slices.SortFunc(routes, func(a, b routeProxy) int {
+		return cmp.Compare(len(b.prefix), len(a.prefix))
 	})
 	return routes, nil
 }
@@ -380,6 +382,9 @@ func transportCacheKey(handler Handler, forceAttemptHTTP2 bool) string {
 }
 
 func isClientIPv4Allowed(rawIP string, ranges []IPv4Range) bool {
+	if len(ranges) == 0 {
+		return false
+	}
 	parsed := net.ParseIP(strings.TrimSpace(rawIP))
 	if parsed == nil {
 		return false
@@ -413,11 +418,11 @@ func normalizeIPv4Ranges(in []IPv4Range) []IPv4Range {
 		return nil
 	}
 	out := append([]IPv4Range(nil), in...)
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Start == out[j].Start {
-			return out[i].End < out[j].End
+	slices.SortFunc(out, func(a, b IPv4Range) int {
+		if c := cmp.Compare(a.Start, b.Start); c != 0 {
+			return c
 		}
-		return out[i].Start < out[j].Start
+		return cmp.Compare(a.End, b.End)
 	})
 
 	merged := out[:1]
@@ -489,7 +494,6 @@ func usesTLSHandler(protocol string) bool {
 }
 
 func configureRouteProxyRewrite(proxy *httputil.ReverseProxy, target *url.URL, routePrefix, rewriteHost string) {
-	targetQuery := target.RawQuery
 	normalizedPrefix := normalizeRoutePrefix(routePrefix)
 	if normalizedPrefix == "/" {
 		normalizedPrefix = ""
@@ -498,39 +502,7 @@ func configureRouteProxyRewrite(proxy *httputil.ReverseProxy, target *url.URL, r
 	// Rewrite runs after the standard proxy removes hop-by-hop headers.
 	proxy.Rewrite = func(pr *httputil.ProxyRequest) {
 		req := pr.Out
-		trimmedPath, trimmedRawPath := trimRoutePrefix(req.URL.Path, req.URL.RawPath, normalizedPrefix)
-		cleanSuffix := cleanProxySuffix(trimmedPath)
-		if cleanSuffix != trimmedPath || hasPathTraversalSegment(trimmedPath, trimmedRawPath) {
-			trimmedPath = cleanSuffix
-			trimmedRawPath = ""
-		}
-
-		req.URL.Scheme = target.Scheme
-		req.URL.Host = target.Host
-		req.URL.Path = joinProxyPath(target.Path, trimmedPath)
-		if target.RawPath == "" && trimmedRawPath == "" {
-			req.URL.RawPath = ""
-		} else {
-			baseRaw := target.RawPath
-			if baseRaw == "" {
-				baseRaw = target.EscapedPath()
-			}
-			suffixRaw := trimmedRawPath
-			if suffixRaw == "" {
-				suffixRaw = (&url.URL{Path: trimmedPath}).EscapedPath()
-			}
-			req.URL.RawPath = joinProxyPath(baseRaw, suffixRaw)
-		}
-
-		switch {
-		case targetQuery == "":
-			// keep request query as-is
-		case req.URL.RawQuery == "":
-			req.URL.RawQuery = targetQuery
-		default:
-			req.URL.RawQuery = targetQuery + "&" + req.URL.RawQuery
-		}
-
+		rewriteProxyURL(req.URL, target, normalizedPrefix)
 		if _, ok := req.Header["User-Agent"]; !ok {
 			req.Header.Set("User-Agent", "")
 		}
@@ -539,6 +511,44 @@ func configureRouteProxyRewrite(proxy *httputil.ReverseProxy, target *url.URL, r
 			req.Host = hostOverride
 		}
 	}
+}
+
+func rewriteProxyURL(reqURL, target *url.URL, normalizedPrefix string) {
+	trimmedPath, trimmedRawPath := trimRoutePrefix(reqURL.Path, reqURL.RawPath, normalizedPrefix)
+	cleanSuffix := cleanProxySuffix(trimmedPath)
+	if cleanSuffix != trimmedPath || hasPathTraversalSegment(trimmedPath, trimmedRawPath) {
+		trimmedPath = cleanSuffix
+		trimmedRawPath = ""
+	}
+
+	reqURL.Scheme = target.Scheme
+	reqURL.Host = target.Host
+	reqURL.Path = joinProxyPath(target.Path, trimmedPath)
+	if target.RawPath == "" && trimmedRawPath == "" {
+		reqURL.RawPath = ""
+	} else {
+		reqURL.RawPath = joinProxyRawPath(target, trimmedPath, trimmedRawPath)
+	}
+
+	if target.RawQuery != "" {
+		if reqURL.RawQuery == "" {
+			reqURL.RawQuery = target.RawQuery
+		} else {
+			reqURL.RawQuery = target.RawQuery + "&" + reqURL.RawQuery
+		}
+	}
+}
+
+func joinProxyRawPath(target *url.URL, trimmedPath, trimmedRawPath string) string {
+	baseRaw := target.RawPath
+	if baseRaw == "" {
+		baseRaw = target.EscapedPath()
+	}
+	suffixRaw := trimmedRawPath
+	if suffixRaw == "" {
+		suffixRaw = (&url.URL{Path: trimmedPath}).EscapedPath()
+	}
+	return joinProxyPath(baseRaw, suffixRaw)
 }
 
 func trimRoutePrefix(path, rawPath, routePrefix string) (string, string) {
@@ -624,7 +634,11 @@ func configureLocationHeaderRewrite(proxy *httputil.ReverseProxy, matchRe *regex
 	}
 }
 
-const maxHTMLRewriteBytes = 1 << 20
+const (
+	maxHTMLRewriteBytes   = 1 << 20
+	htmlReadInitialCapMin = 512
+	htmlReadInitialCapMax = 32 << 10
+)
 
 type replayBody struct {
 	io.Reader
@@ -683,7 +697,7 @@ func readHTMLPrefix(r io.Reader, length int64) ([]byte, error) {
 	}
 	hint := int(length) + 1
 	// Do not reserve a large declared size until actual body bytes have arrived.
-	body := make([]byte, 0, max(512, min(hint, 32<<10)))
+	body := make([]byte, 0, max(htmlReadInitialCapMin, min(hint, htmlReadInitialCapMax)))
 	for len(body) < limit {
 		if len(body) == cap(body) {
 			size := hint
@@ -925,17 +939,9 @@ func requestFQDN(host string) string {
 }
 
 func loadTrustedCertPool(certPath string) (*x509.CertPool, error) {
-	pemBytes, err := os.ReadFile(certPath)
+	pool, err := app.LoadTrustedCertPool(certPath)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", certPath, err)
-	}
-
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
-	if ok := pool.AppendCertsFromPEM(pemBytes); !ok {
-		return nil, fmt.Errorf("no certificates found in PEM data")
+		return nil, fmt.Errorf("load trusted cert pool: %w", err)
 	}
 	return pool, nil
 }
@@ -1021,8 +1027,13 @@ type flushStatusRecorder struct {
 	*statusRecorder
 }
 
-func (r flushStatusRecorder) Flush() {
+func (r *flushStatusRecorder) Flush() {
 	_ = r.FlushError() // http.Flusher has no error return; ResponseController uses FlushError instead.
+}
+
+type pooledStatusRecorder struct {
+	statusRecorder
+	flusher flushStatusRecorder
 }
 
 func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelSet) http.Handler {
@@ -1034,10 +1045,12 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 			line := formatAccessLogLine(start, ip, r.Method, uri, []byte(" s=ws_start a="), agent)
 			_ = logger.Output(2, line) // Like Print, access logging does not fail requests.
 		}
-		rec, ok := recorders.Get().(*statusRecorder)
+		pooled, ok := recorders.Get().(*pooledStatusRecorder)
 		if !ok {
-			rec = new(statusRecorder)
+			pooled = new(pooledStatusRecorder)
+			pooled.flusher.statusRecorder = &pooled.statusRecorder
 		}
+		rec := &pooled.statusRecorder
 		*rec = statusRecorder{ResponseWriter: w, tunnels: tunnels}
 		defer func() {
 			if rec.tunnel != nil {
@@ -1045,11 +1058,11 @@ func accessLogMiddleware(next http.Handler, logger *log.Logger, tunnels *tunnelS
 			}
 			// Keep no request or connection references in idle recorders.
 			*rec = statusRecorder{}
-			recorders.Put(rec)
+			recorders.Put(pooled)
 		}()
 		var writer http.ResponseWriter = rec
 		if _, ok := w.(http.Flusher); ok {
-			writer = flushStatusRecorder{rec}
+			writer = &pooled.flusher
 		}
 		next.ServeHTTP(writer, r)
 		if rec.status == 0 {

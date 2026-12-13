@@ -491,7 +491,7 @@ func ensureChallengeDir(path string, _, gid int) error {
 	if err := validateChallengeDir(clean); err != nil {
 		return err
 	}
-	if err := ensureOwnedDir(clean, 0, gid, 0o750); err != nil {
+	if err := ensureOwnedDir(clean, 0, gid); err != nil {
 		return fmt.Errorf("prepare acme challenge dir %s: %w", clean, err)
 	}
 	return nil

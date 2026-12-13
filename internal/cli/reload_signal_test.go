@@ -67,10 +67,10 @@ func TestFindHTTPSDPIDsVerifiesUIDAndExecutable(t *testing.T) {
 	dir := t.TempDir()
 	webdBin := filepath.Join(dir, "webd")
 	otherBin := filepath.Join(dir, "other")
-	if err := os.WriteFile(webdBin, []byte("bin"), 0o700); err != nil {
+	if err := os.WriteFile(webdBin, []byte("bin"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(otherBin, []byte("bin"), 0o700); err != nil {
+	if err := os.WriteFile(otherBin, []byte("bin"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -94,9 +94,9 @@ func TestFindHTTPSDPIDsVerifiesUIDAndExecutable(t *testing.T) {
 	}
 
 	writeProc("1001", "webd", 999, webdBin)
-	writeProc("1002", "webd", 1000, webdBin)   // wrong UID
-	writeProc("1003", "webd", 999, otherBin)   // wrong executable
-	writeProc("1004", "other", 999, webdBin)   // wrong comm
+	writeProc("1002", "webd", 1000, webdBin) // wrong UID
+	writeProc("1003", "webd", 999, otherBin) // wrong executable
+	writeProc("1004", "other", 999, webdBin) // wrong comm
 
 	got, err := findHTTPSDPIDs(procRoot, 999, webdBin)
 	if err != nil {
@@ -159,7 +159,7 @@ func TestEnsureOwnedDirAndWriteFileAtomicRejectSymlinks(t *testing.T) {
 	if err := os.Symlink(realDir, dirLink); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureOwnedDir(dirLink, -1, -1, 0o750); err == nil {
+	if err := ensureOwnedDir(dirLink, -1, -1); err == nil {
 		t.Fatal("ensureOwnedDir() succeeded on symlink; want error")
 	}
 
@@ -174,7 +174,7 @@ func TestEnsureOwnedDirAndWriteFileAtomicRejectSymlinks(t *testing.T) {
 	if _, err := writeFileAtomicOwned(fileLink, []byte("overwritten"), 0o640, -1, -1); err == nil {
 		t.Fatal("writeFileAtomicOwned() succeeded on symlink destination; want error")
 	}
-	got, err := os.ReadFile(targetFile)
+	got, err := os.ReadFile(targetFile) //nolint:gosec // Reads private test temp file created above.
 	if err != nil || string(got) != "original" {
 		t.Fatalf("symlink target modified: got %q, err=%v", string(got), err)
 	}

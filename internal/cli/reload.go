@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -84,30 +85,20 @@ func runReload(logOut io.Writer, opts Options) error {
 		return fmt.Errorf("resolve reload user %q: %w", opts.RunUser, err)
 	}
 
-	if err := validateRunTLSDirs(opts); err != nil {
+	if err = validateRunTLSDirs(opts); err != nil {
 		return fmt.Errorf("validate reload runtime directory: %w", err)
 	}
-	if err := ensureRuntimeTLSDir(opts, runGID); err != nil {
+	if err = ensureRuntimeTLSDir(opts, runGID); err != nil {
 		return fmt.Errorf("prepare reload runtime directory: %w", err)
 	}
 
-	if _, err := findReloadTargets(opts, runUID); err != nil {
+	if _, err = findReloadTargets(opts, runUID); err != nil {
 		return fmt.Errorf("select processes for reload: %w", err)
 	}
 
-	var artifactsChanged bool
-	if opts.OnlyLocalTLS {
-		artifactsChanged, err = stageOnlyLocalTLSArtifacts(opts, runUID, runGID)
-	} else {
-		artifactsChanged, err = stageTLSArtifacts(opts, runUID, runGID)
-	}
+	artifactsChanged, err := stageReloadArtifacts(opts, runUID, runGID, opsLog)
 	if err != nil {
 		return fmt.Errorf("stage reload artifacts: %w", err)
-	}
-	if opts.OnlyLocalTLS {
-		opsLog.Printf("staged runtime tls artifacts cert=%s key=%s owner=%s mode=only-local-tls", opts.TLSCertDest, opts.TLSKeyDest, opts.RunUser)
-	} else {
-		opsLog.Printf("staged runtime artifacts config=%s cert=%s key=%s owner=%s", opts.ConfigDest, opts.TLSCertDest, opts.TLSKeyDest, opts.RunUser)
 	}
 
 	if !artifactsChanged && !opts.Force {
@@ -129,6 +120,23 @@ func runReload(logOut io.Writer, opts Options) error {
 	}
 
 	return signalReloadTargets(pids, logs, syscall.Kill)
+}
+
+func stageReloadArtifacts(opts Options, runUID, runGID int, opsLog interface{ Printf(string, ...any) }) (bool, error) {
+	if opts.OnlyLocalTLS {
+		changed, err := stageOnlyLocalTLSArtifacts(opts, runUID, runGID)
+		if err != nil {
+			return false, err
+		}
+		opsLog.Printf("staged runtime tls artifacts cert=%s key=%s owner=%s mode=only-local-tls", opts.TLSCertDest, opts.TLSKeyDest, opts.RunUser)
+		return changed, nil
+	}
+	changed, err := stageTLSArtifacts(opts, runUID, runGID)
+	if err != nil {
+		return false, err
+	}
+	opsLog.Printf("staged runtime artifacts config=%s cert=%s key=%s owner=%s", opts.ConfigDest, opts.TLSCertDest, opts.TLSKeyDest, opts.RunUser)
+	return changed, nil
 }
 
 func findReloadTargets(opts Options, runUID int) ([]int, error) {
@@ -189,6 +197,11 @@ func validateRunTLSDirs(opts Options) error {
 	return nil
 }
 
+const (
+	runtimeDirMode         = 0o750
+	tlsBackendProbeTimeout = 5 * time.Second
+)
+
 func ensureRuntimeTLSDir(opts Options, gid int) error {
 	runtimeDir := filepath.Clean(filepath.Dir(opts.TLSCertDest))
 	if runtimeDir != filepath.Clean(filepath.Dir(opts.TLSKeyDest)) {
@@ -198,19 +211,19 @@ func ensureRuntimeTLSDir(opts Options, gid int) error {
 		return fmt.Errorf("runtime config and TLS destinations must share one directory")
 	}
 
-	if err := ensureOwnedDir(runtimeDir, 0, gid, 0o750); err != nil {
+	if err := ensureOwnedDir(runtimeDir, 0, gid); err != nil {
 		return fmt.Errorf("prepare runtime TLS directory %s: %w", runtimeDir, err)
 	}
 
 	return nil
 }
 
-func ensureOwnedDir(path string, uid, gid int, mode os.FileMode) error {
+func ensureOwnedDir(path string, uid, gid int) error {
 	clean := filepath.Clean(path)
-	if err := os.MkdirAll(clean, mode); err != nil {
+	if err := os.MkdirAll(clean, runtimeDirMode); err != nil {
 		return fmt.Errorf("create directory %s: %w", clean, err)
 	}
-	dir, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0) //nolint:gosec // Refuse symlinks and non-directories atomically.
+	dir, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return fmt.Errorf("open directory %s without following symlinks: %w", clean, err)
 	}
@@ -219,12 +232,12 @@ func ensureOwnedDir(path string, uid, gid int, mode os.FileMode) error {
 		opErr = dir.Chown(uid, gid)
 	}
 	if opErr == nil {
-		opErr = dir.Chmod(mode)
+		opErr = dir.Chmod(runtimeDirMode)
 	}
 	return errors.Join(opErr, dir.Close())
 }
 
-func lookupRunUser(name string) (uid int, gid int, err error) {
+func lookupRunUser(name string) (int, int, error) {
 	line, err := runGetent("passwd", name)
 	if err != nil {
 		return 0, 0, fmt.Errorf("resolve run user %s: %w", name, err)
@@ -233,11 +246,11 @@ func lookupRunUser(name string) (uid int, gid int, err error) {
 	if len(parts) != 7 {
 		return 0, 0, fmt.Errorf("malformed passwd entry for %s: %q", name, line)
 	}
-	uid, err = strconv.Atoi(parts[2])
+	uid, err := strconv.Atoi(parts[2])
 	if err != nil {
 		return 0, 0, fmt.Errorf("parse uid for %s: %w", name, err)
 	}
-	gid, err = strconv.Atoi(parts[3])
+	gid, err := strconv.Atoi(parts[3])
 	if err != nil {
 		return 0, 0, fmt.Errorf("parse gid for %s: %w", name, err)
 	}
@@ -248,9 +261,9 @@ func runGetent(database, key string) (string, error) {
 	if _, err := exec.LookPath("getent"); err != nil {
 		return "", fmt.Errorf("getent not found in PATH")
 	}
-	out, err := exec.Command("getent", database, key).CombinedOutput()
+	out, err := exec.Command("getent", database, key).CombinedOutput() //nolint:gosec // Fixed getent binary with validated lookup arguments.
 	if err != nil {
-		return "", fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("getent %s %s: %w: %s", database, key, err, strings.TrimSpace(string(out)))
 	}
 	line := strings.TrimSpace(string(out))
 	if line == "" {
@@ -486,14 +499,15 @@ func buildRuntimeHandlerForURL(handlerURL string, insecure bool, abortiveClose b
 		IPv4Addresses: resolvedIPs,
 		AbortiveClose: abortiveClose,
 	}
-	if trustedCA != nil {
+	switch {
+	case trustedCA != nil:
 		// Explicit trusted_ca: always hard-fail. Silently falling back to
 		// system trust would defeat the operator's explicit trust anchor.
 		resolvedTrustedCA, err = stageTrustedCA(trustedCA, handlerCfg, uid, gid, stagedCAs)
 		if err != nil {
 			return server.Handler{}, err
 		}
-	} else if insecure {
+	case insecure:
 		// insecure (cert-pin) mode: hard-fail for non-loopback backends.
 		// For loopback backends the service may not be running yet at daemon
 		// start time; a staging failure is treated as non-fatal and falls
@@ -505,7 +519,7 @@ func buildRuntimeHandlerForURL(handlerURL string, insecure bool, abortiveClose b
 			}
 			resolvedTrustedCA = nil
 		}
-	} else if protocol == "https" || protocol == "wss" {
+	case protocol == "https" || protocol == "wss":
 		// Auto-discovery mode: the operator did not configure an explicit CA.
 		// For non-loopback backends degrade gracefully only on transient fetch
 		// failures (backend unreachable). For loopback backends degrade on any
@@ -756,7 +770,7 @@ func autoTrustedCAName(handler server.Handler) string {
 }
 
 func ensureRuntimeTrustedCADir(_, gid int) error {
-	if err := ensureOwnedDir(DefaultRuntimeTrustedCADir, 0, gid, 0o750); err != nil {
+	if err := ensureOwnedDir(DefaultRuntimeTrustedCADir, 0, gid); err != nil {
 		return fmt.Errorf("prepare trusted_ca runtime directory %s: %w", DefaultRuntimeTrustedCADir, err)
 	}
 	return nil
@@ -876,9 +890,9 @@ func fetchVerifiedHandlerOSCACerts(handler server.Handler) ([]*x509.Certificate,
 }
 
 func fetchHandlerPeerCertificates(handler server.Handler) ([]*x509.Certificate, error) {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialer := &net.Dialer{Timeout: tlsBackendProbeTimeout}
 	tlsConfig := &tls.Config{
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: true, //nolint:gosec // Intentionally fetches peer chain before explicit verification or pinning.
 		ServerName:         handler.Hostname,
 		MinVersion:         tls.VersionTLS12,
 	}
@@ -1029,7 +1043,7 @@ func writeFileAtomicOwned(dst string, content []byte, mode os.FileMode, uid, gid
 	base := filepath.Base(dst)
 	tmp, err := os.CreateTemp(dir, base+".tmp-")
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("create temp file for %s: %w", dst, err)
 	}
 	tmpPath := tmp.Name()
 	defer func() {
@@ -1037,24 +1051,24 @@ func writeFileAtomicOwned(dst string, content []byte, mode os.FileMode, uid, gid
 	}()
 
 	if uid >= 0 || gid >= 0 {
-		if err := tmp.Chown(uid, gid); err != nil {
+		if err = tmp.Chown(uid, gid); err != nil {
 			_ = tmp.Close()
-			return false, err
+			return false, fmt.Errorf("chown temp file for %s: %w", dst, err)
 		}
 	}
-	if err := tmp.Chmod(mode); err != nil {
+	if err = tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
-		return false, err
+		return false, fmt.Errorf("chmod temp file for %s: %w", dst, err)
 	}
-	if _, err := tmp.Write(content); err != nil {
+	if _, err = tmp.Write(content); err != nil {
 		_ = tmp.Close()
-		return false, err
+		return false, fmt.Errorf("write temp file for %s: %w", dst, err)
 	}
-	if err := tmp.Close(); err != nil {
-		return false, err
+	if err = tmp.Close(); err != nil {
+		return false, fmt.Errorf("close temp file for %s: %w", dst, err)
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return false, err
+	if err = os.Rename(tmpPath, dst); err != nil {
+		return false, fmt.Errorf("publish %s: %w", dst, err)
 	}
 	return true, nil
 }
@@ -1065,37 +1079,42 @@ func existingRegularFileMatches(dst string, content []byte, mode os.FileMode, ui
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
-		return false, err
+		return false, fmt.Errorf("open destination %s: %w", dst, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("stat destination %s: %w", dst, err)
 	}
 	if !info.Mode().IsRegular() {
 		return false, fmt.Errorf("destination %s is not a regular file", dst)
 	}
-	existing, err := io.ReadAll(f)
-	if err != nil {
-		return false, err
-	}
-	if !bytes.Equal(existing, content) || info.Mode().Perm() != mode.Perm() {
+	if info.Mode().Perm() != mode.Perm() || !fileOwnerMatches(info, uid, gid) {
 		return false, nil
 	}
-	if uid >= 0 || gid >= 0 {
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return false, nil
-		}
-		if uid >= 0 && int(st.Uid) != uid {
-			return false, nil
-		}
-		if gid >= 0 && int(st.Gid) != gid {
-			return false, nil
-		}
+	existing, err := io.ReadAll(f)
+	if err != nil {
+		return false, fmt.Errorf("read destination %s: %w", dst, err)
 	}
-	return true, nil
+	return bytes.Equal(existing, content), nil
+}
+
+func fileOwnerMatches(info os.FileInfo, uid, gid int) bool {
+	if uid < 0 && gid < 0 {
+		return true
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	if uid >= 0 && int(st.Uid) != uid {
+		return false
+	}
+	if gid >= 0 && int(st.Gid) != gid {
+		return false
+	}
+	return true
 }
 
 func filterPIDsBoundToPorts(
@@ -1131,7 +1150,7 @@ func filterPIDsBoundToPorts(
 		candidates = owners
 	}
 
-	sort.Ints(candidates)
+	slices.Sort(candidates)
 	return candidates, nil
 }
 
@@ -1140,7 +1159,11 @@ func parsePort(addr string) (int, error) {
 	if splitErr != nil {
 		portStr = strings.TrimPrefix(addr, ":")
 	}
-	return strconv.Atoi(portStr)
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return 0, fmt.Errorf("parse port %q: %w", portStr, err)
+	}
+	return port, nil
 }
 
 func pidsOwningInodes(procRoot string, pids []int, inodes map[string]struct{}) []int {
@@ -1177,7 +1200,7 @@ func findHTTPSDPIDs(procRoot string, runUID int, expectedExe string) ([]int, err
 
 	var expectedResolved string
 	if expectedExe != "" {
-		if resolved, err := filepath.EvalSymlinks(expectedExe); err == nil {
+		if resolved, resolveErr := filepath.EvalSymlinks(expectedExe); resolveErr == nil {
 			expectedResolved = resolved
 		}
 	}
@@ -1192,34 +1215,35 @@ func findHTTPSDPIDs(procRoot string, runUID int, expectedExe string) ([]int, err
 		if convErr != nil || pid == self {
 			continue
 		}
-
 		pidDir := filepath.Join(procRoot, entry.Name())
-		comm, readErr := os.ReadFile(filepath.Join(pidDir, "comm"))
-		if readErr != nil || strings.TrimSpace(string(comm)) != "webd" {
-			continue
+		if isVerifiedWebdProcess(pidDir, runUID, expectedExe, expectedResolved) {
+			pids = append(pids, pid)
 		}
-
-		statusBytes, statusErr := os.ReadFile(filepath.Join(pidDir, "status"))
-		if statusErr != nil {
-			continue
-		}
-		realUID, effectiveUID, ok := parseProcStatusUIDs(string(statusBytes))
-		if !ok || realUID != runUID || effectiveUID != runUID {
-			continue
-		}
-
-		exeTarget, exeErr := os.Readlink(filepath.Join(pidDir, "exe"))
-		if exeErr != nil || !matchesExpectedWebdExe(exeTarget, expectedExe, expectedResolved) {
-			continue
-		}
-
-		pids = append(pids, pid)
 	}
-	sort.Ints(pids)
+	slices.Sort(pids)
 	return pids, nil
 }
 
-func parseProcStatusUIDs(status string) (realUID, effectiveUID int, ok bool) {
+func isVerifiedWebdProcess(pidDir string, runUID int, expectedExe, expectedResolved string) bool {
+	comm, err := os.ReadFile(filepath.Join(pidDir, "comm")) //nolint:gosec // Reads /proc/<pid>/comm for numeric PID entries.
+	if err != nil || strings.TrimSpace(string(comm)) != "webd" {
+		return false
+	}
+
+	statusBytes, err := os.ReadFile(filepath.Join(pidDir, "status")) //nolint:gosec // Reads /proc/<pid>/status for numeric PID entries.
+	if err != nil {
+		return false
+	}
+	realUID, effectiveUID, ok := parseProcStatusUIDs(string(statusBytes))
+	if !ok || realUID != runUID || effectiveUID != runUID {
+		return false
+	}
+
+	exeTarget, err := os.Readlink(filepath.Join(pidDir, "exe"))
+	return err == nil && matchesExpectedWebdExe(exeTarget, expectedExe, expectedResolved)
+}
+
+func parseProcStatusUIDs(status string) (int, int, bool) {
 	for line := range strings.SplitSeq(status, "\n") {
 		if !strings.HasPrefix(line, "Uid:") {
 			continue

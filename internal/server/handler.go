@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -24,12 +23,15 @@ import (
 )
 
 const (
-	defaultMaxIdleConns        = 256
-	defaultMaxIdleConnsPerHost = 64
-	defaultMaxConnsPerHost     = 256
-	defaultIdleConnTimeout     = 90 * time.Second
-	upstreamDialTimeout        = 30 * time.Second
-	upstreamHeaderTimeout      = 30 * time.Second
+	defaultMaxIdleConns           = 256
+	defaultMaxIdleConnsPerHost    = 64
+	defaultMaxConnsPerHost        = 256
+	defaultIdleConnTimeout        = 90 * time.Second
+	upstreamDialTimeout           = 30 * time.Second
+	upstreamDialKeepAlive         = 30 * time.Second
+	upstreamTLSHandshakeTimeout   = 10 * time.Second
+	upstreamHeaderTimeout         = 30 * time.Second
+	upstreamExpectContinueTimeout = 1 * time.Second
 )
 
 func newRequestRouter(activeRoutes *atomic.Pointer[routeSet], errLog *log.Logger, httpsAddr string, allowedRedirectHost func(string) bool) http.Handler {
@@ -204,6 +206,9 @@ func canonicalizeRequestPath(p string) string {
 	if p == "" {
 		return "/"
 	}
+	if isCanonicalRequestPath(p) {
+		return p
+	}
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
@@ -212,6 +217,23 @@ func canonicalizeRequestPath(p string) string {
 		cleaned += "/"
 	}
 	return cleaned
+}
+
+func isCanonicalRequestPath(p string) bool {
+	if p[0] != '/' {
+		return false
+	}
+	for i := 1; i < len(p); i++ {
+		if p[i] == '/' && p[i-1] == '/' {
+			return false
+		}
+		if p[i] == '.' && p[i-1] == '/' {
+			if i+1 == len(p) || p[i+1] == '/' || (p[i+1] == '.' && (i+2 == len(p) || p[i+2] == '/')) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func hasPathTraversalSegment(decodedPath, rawPath string) bool {
@@ -279,7 +301,16 @@ func handleMatchedRouteRequest(w http.ResponseWriter, r *http.Request, route rou
 
 func isWebSocketUpgrade(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
-		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+		hasHeaderToken(r.Header.Get("Connection"), "upgrade")
+}
+
+func hasHeaderToken(headerValue, token string) bool {
+	for part := range strings.SplitSeq(headerValue, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return true
+		}
+	}
+	return false
 }
 
 func handleForbiddenRequest(w http.ResponseWriter, r *http.Request, routePrefix, clientIP string, errLog *log.Logger) {
@@ -326,16 +357,19 @@ func writeRejection(w http.ResponseWriter, status int, body []byte) {
 }
 
 func handleProxyTransport(handler Handler, forceAttemptHTTP2 bool) (http.RoundTripper, error) {
-	base := http.DefaultTransport.(*http.Transport).Clone()
+	base := &http.Transport{}
+	if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+		base = defaultTransport.Clone()
+	}
 	base.DisableKeepAlives = false
 	base.MaxIdleConns = defaultMaxIdleConns
 	base.MaxIdleConnsPerHost = defaultMaxIdleConnsPerHost
 	base.IdleConnTimeout = defaultIdleConnTimeout
 	base.MaxConnsPerHost = defaultMaxConnsPerHost
 	base.ForceAttemptHTTP2 = forceAttemptHTTP2
-	base.TLSHandshakeTimeout = 10 * time.Second
+	base.TLSHandshakeTimeout = upstreamTLSHandshakeTimeout
 	base.ResponseHeaderTimeout = upstreamHeaderTimeout
-	base.ExpectContinueTimeout = 1 * time.Second
+	base.ExpectContinueTimeout = upstreamExpectContinueTimeout
 	base.DialContext = newUpstreamDialContext(handler)
 
 	if usesTLSHandler(handler.Protocol) {
@@ -349,7 +383,7 @@ func handleProxyTransport(handler Handler, forceAttemptHTTP2 bool) (http.RoundTr
 func newUpstreamDialContext(handler Handler) func(context.Context, string, string) (net.Conn, error) {
 	addresses := append([]string(nil), handler.IPv4Addresses...)
 	port := strconv.Itoa(handler.Port)
-	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{KeepAlive: upstreamDialKeepAlive}
 	return func(ctx context.Context, network, _ string) (net.Conn, error) {
 		conn, err := dialHandler(ctx, dialer.DialContext, network, addresses, port)
 		if err != nil {
@@ -448,33 +482,14 @@ func dialHandler(
 }
 
 func loadPinnedCerts(certPath string) ([]*x509.Certificate, error) {
-	pemBytes, err := os.ReadFile(certPath)
+	pemBytes, err := os.ReadFile(certPath) //nolint:gosec // Operator-configured staged certificate path.
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", certPath, err)
 	}
-
-	certs := make([]*x509.Certificate, 0, 1)
-	rest := pemBytes
-	for len(rest) > 0 {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, parseErr := x509.ParseCertificate(block.Bytes)
-		if parseErr != nil {
-			return nil, fmt.Errorf("parse certificate from %s: %w", certPath, parseErr)
-		}
-		certs = append(certs, cert)
+	certs, err := app.ParseCertificatesFromPEM(pemBytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse certificate from %s: %w", certPath, err)
 	}
-
-	if len(certs) == 0 {
-		return nil, fmt.Errorf("no certificates found in PEM data")
-	}
-
 	return certs, nil
 }
 

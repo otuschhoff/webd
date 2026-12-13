@@ -429,7 +429,9 @@ func TestStatusRecorder_HijackDelegates(t *testing.T) {
 	if !ok {
 		t.Fatal("statusRecorder does not implement http.Hijacker")
 	}
-	hijacker.Hijack()
+	if _, _, err := hijacker.Hijack(); err != nil {
+		t.Fatalf("Hijack() unexpected error: %v", err)
+	}
 	if !inner.hijackCalled {
 		t.Error("Hijack() was not delegated to the underlying ResponseWriter")
 	}

@@ -90,14 +90,16 @@ func (c *trackedTunnel) WriteTo(dst io.Writer) (int64, error) {
 	return copyTunnel(dst, c.Conn)
 }
 
+// Each blocked upgrade copy holds its buffer for the life of the tunnel.
+// One TLS record's worth is enough without retaining the 32 KiB default.
+const tunnelCopyBufferSize = 16 << 10
+
 func copyTunnel(dst io.Writer, src io.Reader) (int64, error) {
 	var buf []byte
 	_, writesTo := src.(io.WriterTo)
 	_, readsFrom := dst.(io.ReaderFrom)
 	if !writesTo && !readsFrom {
-		// Each blocked upgrade copy holds its buffer for the life of the tunnel.
-		// One TLS record's worth is enough without retaining the 32 KiB default.
-		buf = make([]byte, 16<<10)
+		buf = make([]byte, tunnelCopyBufferSize)
 	}
 	n, err := io.CopyBuffer(dst, src, buf)
 	if err != nil {

@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const Version = "v0.1.1"
+const Version = "v0.1.2"
 
 // BuildTime and CommitSHA are build metadata values populated at link time.
 var (

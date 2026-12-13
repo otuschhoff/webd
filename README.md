@@ -662,6 +662,8 @@ journalctl -u webd.service -f
 
 ## Build From Source (xc)
 
+Building from source requires Go 1.27.5 or newer. Use the latest patch release for your Go version.
+
 This repository defines `xc` tasks under the `Tasks` heading below.
 
 Examples:
@@ -733,7 +735,7 @@ The [Go quality workflow](.github/workflows/quality.yml) runs tests on Linux
 with and without CGO. The CGO job installs libacl headers and runs the race
 detector. Neither job changes host accounts or installs systemd services.
 
-Run the same lint gate locally with Go 1.27.4, Git, Bash, and `jq`:
+Run the same lint gate locally with Go 1.27.5, Git, Bash, and `jq`:
 
 ```sh
 CGO_ENABLED=0 bash scripts/lint.sh HEAD /tmp/webd-lint

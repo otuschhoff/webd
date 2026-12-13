@@ -59,7 +59,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.27.4"
+          go-version-file: go.mod
       - name: Record full lint results and check changed lines
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}

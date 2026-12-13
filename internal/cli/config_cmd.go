@@ -8,10 +8,11 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
-	"webd/internal/server"
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
+
+	"webd/internal/server"
 )
 
 type configRouteAddOptions struct {
@@ -316,11 +317,7 @@ func applyRouteOptions(r *Route, opts configRouteModifyOptions) error {
 		r.Websocket = nil
 	}
 	if opts.SetWebsocket {
-		parsedWS, parseErr := parseWebsocketFlag(opts.Websocket)
-		if parseErr != nil {
-			return parseErr
-		}
-		r.Websocket = parsedWS
+		r.Websocket = parseWebsocketFlag(opts.Websocket)
 	}
 	if opts.SetBrowse {
 		r.Browse = opts.Browse
@@ -408,25 +405,21 @@ func buildRouteFromAddOptions(opts configRouteAddOptions) (Route, error) {
 	}
 
 	if strings.TrimSpace(opts.Websocket) != "" {
-		ws, err := parseWebsocketFlag(opts.Websocket)
-		if err != nil {
-			return Route{}, err
-		}
-		r.Websocket = ws
+		r.Websocket = parseWebsocketFlag(opts.Websocket)
 	}
 
 	return r, nil
 }
 
-func parseWebsocketFlag(raw string) (*WebsocketValue, error) {
+func parseWebsocketFlag(raw string) *WebsocketValue {
 	v := strings.TrimSpace(raw)
 	switch strings.ToLower(v) {
 	case "", "auto":
-		return nil, nil
+		return nil
 	case "false":
-		return &WebsocketValue{disabled: true}, nil
+		return &WebsocketValue{disabled: true}
 	default:
-		return &WebsocketValue{url: v}, nil
+		return &WebsocketValue{url: v}
 	}
 }
 
